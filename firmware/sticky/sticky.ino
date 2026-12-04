@@ -31,7 +31,7 @@
 #include <bb_captouch.h>
 #include "screens.h"
 
-#define FW_VERSION "0.3.2"
+#define FW_VERSION "0.3.3"
 #ifndef DEVICE_KEY
 #define DEVICE_KEY ""
 #endif
@@ -790,13 +790,16 @@ void setup() {
   digits = (uint8_t*)ps_malloc(DIGITS_BYTES);
   tmpBuf = (uint8_t*)ps_malloc(FRAME_BYTES);
 
+  Serial.println("[1] display.begin");
   if (!display.begin()) Serial.println(display.lastResult().message);
+  Serial.println("[2] display ok");
 
   prefs.begin("cfg", true);
   apiBase = prefs.getString("api", "");
   prefs.end();
 
   showStatic(SCREEN_LOADING);  // сразу показываем, что прошивка стартовала
+  Serial.println("[3] loading shown");
 
   // Касания включаются только после удачной калибровки (держать OK 2 с).
   // Если прошлый запуск завис на сенсоре — сенсор больше не трогаем, пока его не включат вручную.
@@ -814,6 +817,7 @@ void setup() {
   prefs.putBool("trying", false);
   prefs.end();
 
+  Serial.println("[4] wifi");
   WiFi.mode(WIFI_STA);
   loadNets();
   if (netCount == 0) importCurrentConfig();  // переход с v0.1: берём сеть, сохранённую в ней
@@ -840,9 +844,12 @@ void setup() {
   struct tm t;
   if (online) getLocalTime(&t, 10000);
 
+  Serial.printf("[5] online=%d nets=%d\n", online, netCount);
   lastFetchOk = online && fetchAll();
+  Serial.printf("[6] fetch=%d api=%s\n", lastFetchOk, apiBase.c_str());
   lastFetch = millis();
   render();
+  Serial.println("[7] rendered");
 }
 
 void loop() {
