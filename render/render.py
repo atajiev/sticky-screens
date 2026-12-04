@@ -623,6 +623,7 @@ def main():
 
     now = dt.datetime.now(TZ)
     import private
+    diag = {}
     if a.mock:
         weather, rates, nbkr_date = mock_data()
         tasks, events = private.mock_tasks(now), private.mock_calendar(now)
@@ -632,12 +633,16 @@ def main():
         tasks = events = None
         try:
             tasks = private.fetch_trello(now)
+            if tasks is None:
+                diag["trello_error"] = "нет секретов TRELLO_KEY / TRELLO_TOKEN"
         except Exception as e:  # noqa: BLE001
-            print("Trello error:", type(e).__name__)
+            diag["trello_error"] = "%s %s" % (type(e).__name__, getattr(e, "code", ""))
+            print("Trello error:", diag["trello_error"])
         try:
             events = private.fetch_calendar(now)
         except Exception as e:  # noqa: BLE001
-            print("Calendar error:", type(e).__name__)
+            diag["calendar_error"] = "%s %s" % (type(e).__name__, getattr(e, "code", ""))
+            print("Calendar error:", diag["calendar_error"])
 
     state = {}
     if a.state and os.path.exists(a.state):
@@ -699,7 +704,7 @@ def main():
     json.dump(new_state, open(os.path.join(pub, "state.json"), "w"))
     # только флаги «подключено», без данных
     json.dump({"updated": now.isoformat(timespec="minutes"), "trello": tasks is not None, "calendar": events is not None,
-               "tasks_count": len(tasks["items"]) if tasks else 0, "events_count": len(events) if events else 0},
+               "tasks_count": len(tasks["items"]) if tasks else 0, "events_count": len(events) if events else 0, **diag},
               open(os.path.join(pub, "status.json"), "w"))
     print("OK", now.isoformat(timespec="minutes"), "trello:", tasks is not None, "calendar:", events is not None)
 
