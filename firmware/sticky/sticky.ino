@@ -31,7 +31,7 @@
 #include <bb_captouch.h>
 #include "screens.h"
 
-#define FW_VERSION "0.3.6"
+#define FW_VERSION "0.3.7"
 #ifndef DEVICE_KEY
 #define DEVICE_KEY ""
 #endif
@@ -124,7 +124,7 @@ bool internetOk();
 bool tryNet(int i);
 bool connectBest();
 bool runPortal();
-void drawMenu(int sel);
+void drawMenu(int sel, bool full);
 void wifiMenu();
 bool httpGetBuf(const String& url, uint8_t* buf, size_t expected, bool withKey);
 bool httpGetStr(const String& url, String& out, bool withKey);
@@ -340,7 +340,7 @@ bool runPortal() {
   return netCount != before;
 }
 
-void drawMenu(int sel) {
+void drawMenu(int sel, bool full) {
   display.drawBitmap(0, 0, SCREEN_WIFI_MENU, SCREEN_W, SCREEN_H, TFT_BLACK, TFT_WHITE);
   display.setTextColor(TFT_BLACK);
   display.setTextSize(3);
@@ -361,20 +361,21 @@ void drawMenu(int sel) {
   display.drawRect(24, y + 2, SCREEN_W - 48, MENU_ROW_H - 4, TFT_BLACK);
   display.drawRect(25, y + 3, SCREEN_W - 50, MENU_ROW_H - 6, TFT_BLACK);
   display.drawRect(26, y + 4, SCREEN_W - 52, MENU_ROW_H - 8, TFT_BLACK);
-  display.updateFast();
+  if (full) display.update();
+  else display.updatePartial(0, 66, SCREEN_W, SCREEN_H - 66 - 44);
 }
 
 void wifiMenu() {
   int items = netCount + 2;  // автовыбор + сети + добавить
   int sel = (pinnedNet < 0) ? 0 : pinnedNet + 1;
-  drawMenu(sel);
+  drawMenu(sel, true);
   uint32_t lastAct = millis();
   while (millis() - lastAct < MENU_TIMEOUT_MS) {
     BtnEvent e = readButton();
     if (e == EV_NONE) { delay(20); continue; }
     lastAct = millis();
-    if (e == EV_UP) { sel = (sel + items - 1) % items; drawMenu(sel); }
-    else if (e == EV_DOWN) { sel = (sel + 1) % items; drawMenu(sel); }
+    if (e == EV_UP) { sel = (sel + items - 1) % items; drawMenu(sel, false); }
+    else if (e == EV_DOWN) { sel = (sel + 1) % items; drawMenu(sel, false); }
     else if (e == EV_LONG_DOWN) break;
     else if (e == EV_AI) {
       showStatic(SCREEN_LOADING);
@@ -392,7 +393,7 @@ void wifiMenu() {
         items = netCount + 2;
       }
       if (online) break;
-      drawMenu(sel);
+      drawMenu(sel, true);
     }
   }
   lastFetchOk = online && fetchAll();
