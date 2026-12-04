@@ -137,3 +137,4 @@ def mock_calendar(now):
          "end": (d + dt.timedelta(days=1)).replace(hour=12).isoformat(), "all_day": False, "where": ""},
     ]
 
+
