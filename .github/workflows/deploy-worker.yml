@@ -1,0 +1,49 @@
+name: deploy-worker
+
+on:
+  push:
+    branches: [main]
+    paths: ["worker/**", ".github/workflows/deploy-worker.yml", ".github/scripts/**"]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Проверка ключей Cloudflare
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::warning::Секреты CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID ещё не добавлены"; exit 0
+          fi
+
+      - uses: actions/setup-node@v4
+        if: env.CLOUDFLARE_API_TOKEN != ''
+        with:
+          node-version: 20
+
+      - name: KV и адрес воркера
+        if: env.CLOUDFLARE_API_TOKEN != ''
+        run: bash .github/scripts/cf_env.sh
+
+      - name: Деплой
+        if: env.CLOUDFLARE_API_TOKEN != ''
+        working-directory: worker
+        run: |
+          sed -i "s/__KV_ID__/${KV_ID}/" wrangler.toml
+          npx --yes wrangler@4 deploy
+
+      - name: Секреты Trello для воркера
+        if: env.CLOUDFLARE_API_TOKEN != ''
+        working-directory: worker
+        env:
+          TRELLO_KEY: ${{ secrets.TRELLO_KEY }}
+          TRELLO_TOKEN: ${{ secrets.TRELLO_TOKEN }}
+        run: |
+          sed -i "s/__KV_ID__/${KV_ID}/" wrangler.toml
+          if [ -n "$TRELLO_KEY" ]; then echo "$TRELLO_KEY" | npx --yes wrangler@4 secret put TRELLO_KEY; fi
+          if [ -n "$TRELLO_TOKEN" ]; then echo "$TRELLO_TOKEN" | npx --yes wrangler@4 secret put TRELLO_TOKEN; fi

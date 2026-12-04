@@ -18,6 +18,9 @@ concurrency:
 jobs:
   render:
     runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
     steps:
       - uses: actions/checkout@v4
 
@@ -25,7 +28,7 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q fonts-inter
-          pip install --quiet pillow
+          pip install --quiet pillow icalendar recurring_ical_events
 
       - name: Прошлое состояние (курсы за прошлый день)
         run: |
@@ -33,11 +36,36 @@ jobs:
           git show out:state.json > /tmp/state.json 2>/dev/null || echo '{}' > /tmp/state.json
 
       - name: Рисуем экраны
+        env:
+          TRELLO_KEY: ${{ secrets.TRELLO_KEY }}
+          TRELLO_TOKEN: ${{ secrets.TRELLO_TOKEN }}
+          GCAL_ICS_URL: ${{ secrets.GCAL_ICS_URL }}
         run: python render/render.py --out out --state /tmp/state.json
 
-      - name: Публикуем в ветку out
+      - name: Личные экраны → Cloudflare KV
+        if: env.CLOUDFLARE_API_TOKEN != ''
         run: |
-          cd out
+          bash .github/scripts/cf_env.sh
+          source "$GITHUB_ENV" 2>/dev/null || true
+          KV_ID=$(grep '^KV_ID=' "$GITHUB_ENV" | tail -1 | cut -d= -f2)
+          API_URL=$(grep '^API_URL=' "$GITHUB_ENV" | tail -1 | cut -d= -f2- || true)
+          python - <<'PY'
+          import base64, json, os
+          d = "out/private"
+          items = [{"key": f, "value": base64.b64encode(open(os.path.join(d, f), "rb").read()).decode(), "base64": True}
+                   for f in sorted(os.listdir(d)) if f.endswith((".bin", ".json"))]
+          json.dump(items, open("/tmp/kv.json", "w"))
+          print("KV files:", len(items))
+          PY
+          curl -fsS -o /dev/null -X PUT \
+            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" -H "Content-Type: application/json" \
+            --data @/tmp/kv.json \
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/storage/kv/namespaces/${KV_ID}/bulk"
+          if [ -n "$API_URL" ]; then echo "{\"api\": \"$API_URL\"}" > out/public/config.json; fi
+
+      - name: Публичные экраны → ветка out
+        run: |
+          cd out/public
           git init -q -b out
           git config user.name "sticky-bot"
           git config user.email "sticky-bot@users.noreply.github.com"

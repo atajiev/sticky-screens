@@ -1,0 +1,15 @@
+name = "sticky-api"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+# id подставляет workflow deploy-worker.yml (находит или создаёт пространство KV «STICKY»)
+[[kv_namespaces]]
+binding = "STICKY"
+id = "__KV_ID__"
+
+[ai]
+binding = "AI"
+
+[vars]
+DONE_LIST = "6afcaa5745627722e7cc943a"  # ✅ Готово на доске «Все проекты»

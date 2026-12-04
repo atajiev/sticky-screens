@@ -366,6 +366,225 @@ def draw_rates(rates, prev, nbkr_date, now):
     return img
 
 
+def fit(d, text, f, maxw):
+    """Обрезает строку с «…», чтобы влезла в maxw пикселей."""
+    if d.textlength(text, font=f) <= maxw:
+        return text
+    while text and d.textlength(text + "…", font=f) > maxw:
+        text = text[:-1]
+    return text.rstrip() + "…"
+
+
+def wrap(d, text, f, maxw, max_lines):
+    words, lines, cur = text.split(), [], ""
+    for w in words:
+        t = (cur + " " + w).strip()
+        if d.textlength(t, font=f) <= maxw:
+            cur = t
+        else:
+            if cur:
+                lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+        lines[-1] = fit(d, lines[-1] + " …", f, maxw)
+    return lines
+
+
+def ev_time(ev):
+    if ev["all_day"]:
+        return "весь день"
+    return dt.datetime.fromisoformat(ev["start"]).strftime("%H:%M")
+
+
+def label_small(d, xy, text):
+    d.text(xy, text, font=font("x", 15), fill=0)
+
+
+def pill(d, x, y, text, f):
+    w = d.textlength(text, font=f)
+    d.rounded_rectangle([x, y, x + w + 16, y + 26], radius=4, fill=0)
+    d.text((x + 8, y + 3), text, font=f, fill=255)
+    return x + w + 16
+
+
+def checkbox(d, x, y, size=18, done=False):
+    d.rounded_rectangle([x, y, x + size, y + size], radius=3, outline=0, width=2)
+
+
+def draw_main_a(weather, rates, prev, now, tasks, events):
+    """Главный экран, вариант A: часы и погода, затем три колонки — сегодня, главное, курсы."""
+    img, d = new_canvas()
+    date = "%s, %d %s" % (DAYS[now.weekday()], now.day, MONTHS[now.month - 1])
+    d.text((22, CLOCK_Y + GLYPH_H + 6), date, font=font("s", 20), fill=0)
+
+    cur, daily = weather["current"], weather["daily"]
+    icon(d, wmo_kind(cur.get("weather_code")), 488, 56, 28)
+    d.text((530, 16), tstr(cur["temperature_2m"]), font=font("x", 44), fill=0)
+    d.text((530, 68), "%s · ощущ. %s" % (WMO_TEXT.get(cur.get("weather_code"), ""), tstr(cur["apparent_temperature"])),
+           font=font("m", 16), fill=0)
+    if len(daily["time"]) > 1:
+        d.text((530, 89), fit(d, "Завтра %s…%s, %s" % (tstr(daily["temperature_2m_min"][1]), tstr(daily["temperature_2m_max"][1]),
+                                                       WMO_TEXT.get(daily["weather_code"][1], "").lower()), font("r", 16), 250),
+               font=font("r", 16), fill=0)
+    d.line([22, 118, W - 22, 118], fill=0, width=2)
+
+    top, bottom = 130, H - 50
+    c1, c2, c3 = 22, 278, 534
+    d.line([c2 - 14, top, c2 - 14, bottom], fill=0, width=2)
+    d.line([c3 - 14, top, c3 - 14, bottom], fill=0, width=2)
+
+    # Колонка 1: сегодня (календарь)
+    label_small(d, (c1, top), "СЕГОДНЯ")
+    y = top + 28
+    if events is None:
+        d.text((c1, y), "Календарь", font=font("s", 18), fill=0)
+        d.text((c1, y + 24), "подключается", font=font("r", 17), fill=0)
+    else:
+        today = [e for e in events if dt.datetime.fromisoformat(e["start"]).date() == now.date()
+                 and (e["all_day"] or dt.datetime.fromisoformat(e["end"]) > now)]
+        if not today:
+            d.text((c1, y), "Встреч больше нет", font=font("m", 18), fill=0)
+        for ev in today[:4]:
+            d.text((c1, y), ev_time(ev), font=font("x", 19), fill=0)
+            lines = wrap(d, ev["title"], font("r", 17), c2 - c1 - 26, 2)
+            for i, ln in enumerate(lines):
+                d.text((c1, y + 23 + i * 20), ln, font=font("r", 17), fill=0)
+            y += 26 + 20 * len(lines) + 8
+            if y > bottom - 50:
+                break
+
+    # Колонка 2: главное (Trello)
+    label_small(d, (c2, top), "ГЛАВНОЕ")
+    y = top + 28
+    if tasks is None:
+        d.text((c2, y), "Trello", font=font("s", 18), fill=0)
+        d.text((c2, y + 24), "подключается", font=font("r", 17), fill=0)
+    else:
+        mt = tasks.get("main")
+        if mt:
+            lines = wrap(d, mt["title"], font("x", 18), c3 - c2 - 46, 3)
+            box_h = 14 + 22 * len(lines) + (18 if mt["tag"] else 0)
+            d.rounded_rectangle([c2, y, c3 - 26, y + box_h], radius=6, outline=0, width=2)
+            yy = y + 7
+            if mt["tag"]:
+                d.text((c2 + 10, yy), mt["tag"], font=font("x", 13), fill=0)
+                yy += 18
+            for ln in lines:
+                d.text((c2 + 10, yy), ln, font=font("x", 18), fill=0)
+                yy += 22
+            y += box_h + 10
+        if tasks["overdue"]:
+            x = pill(d, c2, y, "%d просрочено" % tasks["overdue"], font("x", 15))
+            d.text((x + 8, y + 4), "в Trello", font=font("m", 15), fill=0)
+            y += 36
+        shown = 0
+        for t in tasks["items"]:
+            if mt and t["id"] == mt["id"]:
+                continue
+            if y > bottom - 26:
+                break
+            checkbox(d, c2, y + 2, 16)
+            d.text((c2 + 26, y), fit(d, t["title"], font("m", 17), c3 - c2 - 56), font=font("m", 17), fill=0)
+            y += 28
+            shown += 1
+
+    # Колонка 3: курсы
+    d.text((c3, top), "КУРС НБКР, СОМ", font=font("x", 15), fill=0)
+    y = top + 26
+    for code, mult in CURRENCIES:
+        v = rates.get(code)
+        d.text((c3, y), code if mult == 1 else "%d %s" % (mult, code), font=font("b", 17), fill=0)
+        d.text((W - 46, y - 1), fmt_rate(v * mult) if v else "—", font=font("s", 19), fill=0, anchor="ra")
+        a = arrow(v, prev.get(code))
+        if a:
+            d.text((W - 22, y + 2), a, font=font("m", 13), fill=0, anchor="ra")
+        y += 34
+
+    footer(d, "▲▼ экраны   ·   держать ▼ — Wi-Fi   ·   обновлено %s" % now.strftime("%H:%M"))
+    return img
+
+
+def draw_tasks(tasks, now):
+    img, d = new_canvas()
+    header_sub(d, "Задачи · Trello", now.strftime("%H:%M"))
+    rows = []
+    if tasks is None:
+        d.text((22, 100), "Trello подключается…", font=font("s", 24), fill=0)
+        footer(d, "▲▼ экраны")
+        return img, rows
+    y = 72
+    for t in tasks["items"][:7]:
+        checkbox(d, 26, y + 11, 22)
+        tf = font("x" if t["rank"] <= 1 else "m", 20)
+        x_tag = W - 22
+        right = ""
+        if t["overdue"] and t["due"]:
+            days = (now.date() - dt.datetime.fromisoformat(t["due"]).date()).days
+            right = "−%d дн." % days if days > 0 else "просрочено"
+        elif t["due"]:
+            due = dt.datetime.fromisoformat(t["due"])
+            right = ("сегодня %s" % due.strftime("%H:%M")) if due.date() == now.date() else due.strftime("%d.%m")
+        if right:
+            if t["overdue"]:
+                w = d.textlength(right, font=font("x", 15))
+                d.rounded_rectangle([x_tag - w - 12, y + 9, x_tag, y + 33], radius=3, fill=0)
+                d.text((x_tag - 6, y + 12), right, font=font("x", 15), fill=255, anchor="ra")
+                x_tag -= w + 22
+            else:
+                d.text((x_tag, y + 12), right, font=font("m", 15), fill=0, anchor="ra")
+                x_tag -= d.textlength(right, font=font("m", 15)) + 12
+        if t["tag"]:
+            w = d.textlength(t["tag"], font=font("x", 13))
+            d.rounded_rectangle([x_tag - w - 12, y + 10, x_tag, y + 32], radius=3, outline=0, width=2)
+            d.text((x_tag - 6, y + 13), t["tag"], font=font("x", 13), fill=0, anchor="ra")
+            x_tag -= w + 22
+        d.text((62, y + 9), fit(d, t["title"], tf, x_tag - 70), font=tf, fill=0)
+        rows.append({"id": t["id"], "y": y, "h": 44})
+        y += 46
+        d.line([22, y, W - 22, y], fill=0, width=1)
+    if not tasks["items"]:
+        d.text((22, 100), "На сегодня задач нет", font=font("s", 24), fill=0)
+    footer(d, "Касание по квадрату — «Готово» в Trello   ·   %d в списке   ·   ▲▼ экраны" % len(tasks["items"]))
+    return img, rows
+
+
+def draw_calendar(events, now):
+    img, d = new_canvas()
+    header_sub(d, "Календарь", now.strftime("%H:%M"))
+    if events is None:
+        d.text((22, 100), "Календарь подключается…", font=font("s", 24), fill=0)
+        footer(d, "▲▼ экраны")
+        return img
+    y = 74
+    for day_off, title in ((0, "Сегодня"), (1, "Завтра")):
+        day = (now + dt.timedelta(days=day_off)).date()
+        d.text((22, y), "%s · %s, %d %s" % (title.upper(), DAYS_SHORT[day.weekday()], day.day, MONTHS[day.month - 1]),
+               font=font("x", 15), fill=0)
+        y += 26
+        evs = [e for e in events if dt.datetime.fromisoformat(e["start"]).date() == day]
+        if not evs:
+            d.text((22, y), "Встреч нет", font=font("m", 19), fill=0)
+            y += 32
+        for ev in evs[:5]:
+            past = (not ev["all_day"]) and dt.datetime.fromisoformat(ev["end"]) < now
+            d.text((22, y), ev_time(ev), font=font("x" if not past else "m", 20), fill=0)
+            t = ev["title"] + (" · " + ev["where"] if ev["where"] else "")
+            d.text((140, y + 1), fit(d, t, font("m", 19), W - 170), font=font("m", 19), fill=0)
+            if past:
+                d.line([140, y + 13, 140 + min(d.textlength(fit(d, t, font("m", 19), W - 170), font=font("m", 19)), W - 170), y + 13], fill=0, width=2)
+            y += 32
+            if y > H - 80:
+                break
+        y += 10
+        if y > H - 100:
+            break
+    footer(d, "Google Calendar   ·   ▲▼ экраны")
+    return img
+
+
 def draw_digits():
     """11 глифов (0-9 и ':') 48x72, 1 бит, подряд."""
     f = font("x", 84)
@@ -398,15 +617,27 @@ def main():
     ap.add_argument("--out", default="out")
     ap.add_argument("--state", default=None, help="путь к прошлому state.json")
     ap.add_argument("--mock", action="store_true")
+    ap.add_argument("--preview", action="store_true", help="сохранять PNG личных экранов (только локально!)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
 
     now = dt.datetime.now(TZ)
+    import private
     if a.mock:
         weather, rates, nbkr_date = mock_data()
+        tasks, events = private.mock_tasks(now), private.mock_calendar(now)
     else:
         weather = fetch_weather()
         rates, nbkr_date = fetch_rates()
+        tasks = events = None
+        try:
+            tasks = private.fetch_trello(now)
+        except Exception as e:  # noqa: BLE001
+            print("Trello error:", type(e).__name__)
+        try:
+            events = private.fetch_calendar(now)
+        except Exception as e:  # noqa: BLE001
+            print("Calendar error:", type(e).__name__)
 
     state = {}
     if a.state and os.path.exists(a.state):
@@ -423,24 +654,50 @@ def main():
         prev = {k: v * (1 + ((i % 3) - 1) * 0.002) for i, (k, v) in enumerate(rates.items())}
 
     digits, digits_img = draw_digits()
-    screens = {
-        "main": draw_main(weather, rates, prev, now),
+    pub = os.path.join(a.out, "public")
+    prv = os.path.join(a.out, "private")
+    os.makedirs(pub, exist_ok=True)
+    os.makedirs(prv, exist_ok=True)
+
+    tasks_img, task_rows = draw_tasks(tasks, now)
+    public = {
+        "main_public": draw_main(weather, rates, prev, now),  # для прошивок v0.1–v0.2
         "weather": draw_weather(weather, now),
         "rates": draw_rates(rates, prev, nbkr_date, now),
     }
-    for name, img in screens.items():
+    personal = {
+        "main": draw_main_a(weather, rates, prev, now, tasks, events),
+        "tasks": tasks_img,
+        "calendar": draw_calendar(events, now),
+    }
+
+    def save(folder, name, img, png):
         bits = to_bits(img)
         assert len(bits) == W * H // 8
-        open(os.path.join(a.out, name + ".bin"), "wb").write(bits)
-        prev_img = compose_clock_preview(img.copy(), digits_img, now) if name == "main" else img
-        prev_img.convert("1").save(os.path.join(a.out, name + ".png"))
-    open(os.path.join(a.out, "digits.bin"), "wb").write(digits)
-    json.dump({"updated": now.isoformat(timespec="minutes"), "screens": list(screens),
-               "clock": {"x": CLOCK_X, "y": CLOCK_Y, "w": GLYPH_W, "h": GLYPH_H}},
-              open(os.path.join(a.out, "manifest.json"), "w"), ensure_ascii=False)
-    json.dump(new_state, open(os.path.join(a.out, "state.json"), "w"))
-    print("OK", now.isoformat(timespec="minutes"), "rates:", {k: rates.get(k) for k, _ in CURRENCIES})
+        open(os.path.join(folder, name + ".bin"), "wb").write(bits)
+        if png:
+            p = compose_clock_preview(img.copy(), digits_img, now) if name.startswith("main") else img
+            p.convert("1").save(os.path.join(folder, name + ".png"))
 
+    for name, img in public.items():
+        save(pub, name, img, True)
+    for name, img in personal.items():
+        save(prv, name, img, a.preview or a.mock)
+    # старое имя для прошивок v0.1–v0.2
+    os.replace(os.path.join(pub, "main_public.bin"), os.path.join(pub, "main.bin"))
+    os.replace(os.path.join(pub, "main_public.png"), os.path.join(pub, "main.png"))
+    open(os.path.join(pub, "digits.bin"), "wb").write(digits)
+    for f in ("weather.bin", "rates.bin", "digits.bin"):
+        open(os.path.join(prv, f), "wb").write(open(os.path.join(pub, f), "rb").read())
+    json.dump({"rows": task_rows}, open(os.path.join(prv, "tasks.json"), "w"))
+    order = ["main", "calendar", "tasks", "rates", "weather"]
+    json.dump({"updated": now.isoformat(timespec="minutes"), "screens": order,
+               "clock": {"x": CLOCK_X, "y": CLOCK_Y, "w": GLYPH_W, "h": GLYPH_H}},
+              open(os.path.join(prv, "manifest.json"), "w"), ensure_ascii=False)
+    json.dump({"updated": now.isoformat(timespec="minutes"), "screens": ["main", "weather", "rates"]},
+              open(os.path.join(pub, "manifest.json"), "w"), ensure_ascii=False)
+    json.dump(new_state, open(os.path.join(pub, "state.json"), "w"))
+    print("OK", now.isoformat(timespec="minutes"), "trello:", tasks is not None, "calendar:", events is not None)
 
 if __name__ == "__main__":
     main()
