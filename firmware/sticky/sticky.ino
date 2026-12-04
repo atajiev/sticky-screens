@@ -28,9 +28,10 @@
 #include <esp_wifi.h>
 #include <time.h>
 #include <Seeed_GFX.h>
+#include <bb_captouch.h>
 #include "screens.h"
 
-#define FW_VERSION "0.3"
+#define FW_VERSION "0.3.1"
 #ifndef DEVICE_KEY
 #define DEVICE_KEY ""
 #endif
@@ -68,6 +69,7 @@ static const int MAX_ROWS = 8;
 
 Seeed_GFX display(Seeed_Product::reTerminal_Sticky);
 Preferences prefs;
+BBCapTouch bbtouch;
 
 struct Net { String ssid; String pass; };
 Net nets[MAX_NETS];
@@ -130,8 +132,6 @@ bool fetchAll();
 void parseRows(const String& js);
 void drawClock(bool partial);
 void render();
-bool gtReadReg(uint16_t reg, uint8_t* buf, uint8_t len);
-bool gtWriteReg(uint16_t reg, uint8_t val);
 bool touchBegin();
 bool touchRaw(uint16_t& x, uint16_t& y);
 bool touchCalibrate();
@@ -542,70 +542,29 @@ void render() {
 
 // ---------------------------------------------------------------- касания (GT911)
 
-bool gtReadReg(uint16_t reg, uint8_t* buf, uint8_t len) {
-  Wire.beginTransmission(touchAddr);
-  Wire.write(reg >> 8);
-  Wire.write(reg & 0xFF);
-  if (Wire.endTransmission() != 0) return false;
-  if (Wire.requestFrom((int)touchAddr, (int)len) != len) return false;
-  for (int i = 0; i < len; i++) buf[i] = Wire.read();
-  return true;
-}
-
-bool gtWriteReg(uint16_t reg, uint8_t val) {
-  Wire.beginTransmission(touchAddr);
-  Wire.write(reg >> 8);
-  Wire.write(reg & 0xFF);
-  Wire.write(val);
-  return Wire.endTransmission() == 0;
-}
-
 bool touchBegin() {
   pinMode(PIN_TOUCH_EN, OUTPUT);
   digitalWrite(PIN_TOUCH_EN, HIGH);
-  delay(50);
-  // сброс: INT=LOW во время сброса → адрес 0x5D
-  pinMode(PIN_TOUCH_INT, OUTPUT);
-  digitalWrite(PIN_TOUCH_INT, LOW);
-  pinMode(PIN_TOUCH_RST, OUTPUT);
-  digitalWrite(PIN_TOUCH_RST, LOW);
-  delay(12);
-  digitalWrite(PIN_TOUCH_RST, HIGH);
-  delay(8);
-  pinMode(PIN_TOUCH_INT, INPUT);
-  delay(60);
-  Wire.begin(PIN_TOUCH_SDA, PIN_TOUCH_SCL, 400000);
-  const uint8_t addrs[] = {0x5D, 0x14};
-  for (uint8_t a : addrs) {
-    Wire.beginTransmission(a);
-    if (Wire.endTransmission() == 0) {
-      touchAddr = a;
-      return true;
-    }
-  }
-  return false;
+  delay(250);
+  int r = bbtouch.init(PIN_TOUCH_SDA, PIN_TOUCH_SCL, PIN_TOUCH_RST, PIN_TOUCH_INT, 400000, &Wire);
+  Serial.printf("touch init %d, type %d\n", r, bbtouch.sensorType());
+  return r == CT_SUCCESS;
 }
 
 bool touchRaw(uint16_t& x, uint16_t& y) {
-  uint8_t st = 0;
-  if (!gtReadReg(0x814E, &st, 1)) return false;
-  if (!(st & 0x80)) return false;
-  bool got = false;
-  if ((st & 0x0F) > 0) {
-    uint8_t b[8];
-    if (gtReadReg(0x814F, b, 8)) {
-      x = b[1] | (b[2] << 8);
-      y = b[3] | (b[4] << 8);
-      got = true;
-    }
+  TOUCHINFO ti;
+  if (bbtouch.getSamples(&ti) && ti.count > 0) {
+    x = ti.x[0];
+    y = ti.y[0];
+    return true;
   }
-  gtWriteReg(0x814E, 0);
-  return got;
+  return false;
 }
 
 static bool waitTouch(uint16_t& x, uint16_t& y, uint32_t timeoutMs) {
   uint32_t t0 = millis();
   while (millis() - t0 < timeoutMs) {
+    if (buttonDown(PIN_BTN_AI) || buttonDown(PIN_BTN_UP) || buttonDown(PIN_BTN_DOWN)) return false;  // пропустить
     if (touchRaw(x, y)) {
       uint32_t t1 = millis();  // ждём, пока палец уберут
       uint16_t a, b;
@@ -628,6 +587,9 @@ bool touchCalibrate() {
     display.drawBitmap(0, 0, SCREEN_TOUCH_CAL, SCREEN_W, SCREEN_H, TFT_BLACK, TFT_WHITE);
     display.fillCircle(sx[k], sy[k], 22, TFT_BLACK);
     display.fillCircle(sx[k], sy[k], 8, TFT_WHITE);
+    display.setTextColor(TFT_BLACK);
+    display.setTextSize(2);
+    display.drawString(String("touch type ") + bbtouch.sensorType() + "  step " + (k + 1) + "/2   any button = skip", 150, 440);
     display.update();
     if (!waitTouch(rx[k], ry[k], 60000)) return false;
   }
