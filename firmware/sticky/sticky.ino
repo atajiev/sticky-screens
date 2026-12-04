@@ -31,7 +31,7 @@
 #include <bb_captouch.h>
 #include "screens.h"
 
-#define FW_VERSION "0.3.5"
+#define FW_VERSION "0.3.6"
 #ifndef DEVICE_KEY
 #define DEVICE_KEY ""
 #endif
@@ -871,6 +871,12 @@ void setup() {
 
   showStatic(SCREEN_LOADING);
   online = connectBest();
+  if (!online) {
+    // Ни одна сеть не подключилась — сразу открываем точку Sticky-Setup, чтобы поправить пароль.
+    Serial.println("[4b] no network -> portal");
+    runPortal();
+    online = connectBest();
+  }
   WiFi.setSleep(true);
   configTzTime(TZ_INFO, "pool.ntp.org", "time.google.com");
   struct tm t;
