@@ -1,0 +1,55 @@
+name: build-crosspoint
+
+# Собирает читалку CrossPoint для Sticky с нашими правками (crosspoint/patch.py)
+# и кладёт bootloader / partitions / firmware в ветку fw.
+on:
+  push:
+    branches: [main]
+    paths: ["crosspoint/**", ".github/workflows/crosspoint.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: crosspoint-reader/crosspoint-reader
+          ref: 68d2bc00c167d9f02d485093dff67446fdb1e9c4
+          path: cp
+          submodules: recursive
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Правки и зависимости
+        run: |
+          python crosspoint/patch.py cp
+          pip install --quiet platformio
+          pip install --quiet -r cp/requirements.txt
+
+      - name: Сборка
+        working-directory: cp
+        run: pio run -e sticky-gh_release
+
+      - name: Публикуем в ветку fw
+        run: |
+          mkdir -p fwout
+          B=cp/.pio/build/sticky-gh_release
+          cp $B/firmware.bin fwout/crosspoint.bin
+          cp $B/bootloader.bin fwout/bootloader.bin
+          cp $B/partitions.bin fwout/partitions.bin
+          ls -la fwout
+          cd fwout
+          git init -q -b fw
+          git config user.name "sticky-bot"
+          git config user.email "sticky-bot@users.noreply.github.com"
+          git add -A
+          git commit -q -m "crosspoint $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push -q -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" fw
