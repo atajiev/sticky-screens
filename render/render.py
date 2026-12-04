@@ -697,6 +697,10 @@ def main():
     json.dump({"updated": now.isoformat(timespec="minutes"), "screens": ["main", "weather", "rates"]},
               open(os.path.join(pub, "manifest.json"), "w"), ensure_ascii=False)
     json.dump(new_state, open(os.path.join(pub, "state.json"), "w"))
+    # только флаги «подключено», без данных
+    json.dump({"updated": now.isoformat(timespec="minutes"), "trello": tasks is not None, "calendar": events is not None,
+               "tasks_count": len(tasks["items"]) if tasks else 0, "events_count": len(events) if events else 0},
+              open(os.path.join(pub, "status.json"), "w"))
     print("OK", now.isoformat(timespec="minutes"), "trello:", tasks is not None, "calendar:", events is not None)
 
 if __name__ == "__main__":
