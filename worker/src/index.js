@@ -55,3 +55,4 @@ export default {
     return json({ error: "not found" }, 404);
   },
 };
+

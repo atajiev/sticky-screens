@@ -136,3 +136,4 @@ def mock_calendar(now):
         {"title": "Встреча с партнёром", "start": (d + dt.timedelta(days=1)).replace(hour=11).isoformat(),
          "end": (d + dt.timedelta(days=1)).replace(hour=12).isoformat(), "all_day": False, "where": ""},
     ]
+
