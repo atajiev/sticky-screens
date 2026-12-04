@@ -1,0 +1,46 @@
+name: render-screens
+
+on:
+  schedule:
+    - cron: "7,37 * * * *"   # каждые 30 минут
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["render/**", ".github/workflows/render.yml"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: render
+  cancel-in-progress: false
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Шрифты и Python
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q fonts-inter
+          pip install --quiet pillow
+
+      - name: Прошлое состояние (курсы за прошлый день)
+        run: |
+          git fetch --depth 1 origin out:out || true
+          git show out:state.json > /tmp/state.json 2>/dev/null || echo '{}' > /tmp/state.json
+
+      - name: Рисуем экраны
+        run: python render/render.py --out out --state /tmp/state.json
+
+      - name: Публикуем в ветку out
+        run: |
+          cd out
+          git init -q -b out
+          git config user.name "sticky-bot"
+          git config user.email "sticky-bot@users.noreply.github.com"
+          git add -A
+          git commit -q -m "screens $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push -q -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" out
