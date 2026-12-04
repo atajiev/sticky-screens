@@ -259,7 +259,7 @@ def draw_main(weather, rates, prev, now):
         d.text((x0 + 245, y + 4), tstr(daily["temperature_2m_max"][idx]), font=font("x", 26), fill=0)
         d.text((x0 + 302, y + 10), tstr(daily["temperature_2m_min"][idx]), font=font("m", 19), fill=0)
         p = daily["precipitation_probability_max"][idx]
-        d.text((x0, y + 30), "%s · осадки %s%%" % (WMO_TEXT.get(daily["weather_code"][idx], ""), p if p is not None else "—"),
+        d.text((x0, y + 30), "%s, %s%%" % (WMO_TEXT.get(daily["weather_code"][idx], ""), p if p is not None else "—"),
                font=font("r", 16), fill=0)
 
     # Правая колонка: курсы

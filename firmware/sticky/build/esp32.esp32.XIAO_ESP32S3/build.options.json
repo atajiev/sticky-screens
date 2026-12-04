@@ -5,5 +5,5 @@
   "fqbn": "esp32:esp32:XIAO_ESP32S3:PSRAM=opi",
   "hardwareFolders": "/root/.arduino15/packages",
   "otherLibrariesFolders": "/root/Arduino/libraries",
-  "sketchLocation": "/home/claude/sticky-screens/firmware/sticky"
+  "sketchLocation": "/home/claude/repo/firmware/sticky"
 }

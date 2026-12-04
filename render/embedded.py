@@ -27,7 +27,7 @@ def setup_screen():
         d.text((28, y), s, font=font("m", 22), fill=0)
         y += 40
     d.rectangle([0, H - 44, W, H], fill=0)
-    d.text((28, H - 34), "Сбросить Wi-Fi: при включении держать ▲ и ▼ 3 секунды", font=font("s", 18), fill=255)
+    d.text((28, H - 34), "Ещё сети (телефон, работа): держать ▼ 2 секунды → «Добавить сеть»", font=font("s", 18), fill=255)
     return img
 
 
@@ -36,6 +36,31 @@ def loading_screen():
     d.text((W / 2, 170), "Загружаю экраны…", font=font("x", 40), fill=0, anchor="ma")
     d.text((W / 2, 240), "Если надпись висит дольше минуты —", font=font("m", 22), fill=0, anchor="ma")
     d.text((W / 2, 272), "проверьте интернет. Sticky повторит сам.", font=font("m", 22), fill=0, anchor="ma")
+    return img
+
+
+MENU_ROW_Y0, MENU_ROW_H = 76, 50
+
+
+def wifi_menu():
+    """Фон меню сетей: строка 0 — «Автовыбор», строки 1-5 — сети (их рисует прошивка), строка 6 — «Добавить сеть»."""
+    img, d = new_canvas()
+    d.text((28, 16), "Сети Wi-Fi", font=font("x", 34), fill=0)
+    d.text((W - 28, 28), "● — подключено сейчас", font=font("m", 17), fill=0, anchor="ra")
+    d.line([28, 66, W - 28, 66], fill=0, width=2)
+    d.text((60, MENU_ROW_Y0 + 12), "Автовыбор: лучшая сеть с интернетом", font=font("s", 22), fill=0)
+    d.text((60, MENU_ROW_Y0 + 6 * MENU_ROW_H + 12), "+ Добавить сеть", font=font("s", 22), fill=0)
+    d.rectangle([0, H - 44, W, H], fill=0)
+    d.text((28, H - 34), "▲▼ выбрать   ·   OK — подключиться   ·   держать ▼ — выход", font=font("s", 18), fill=255)
+    return img
+
+
+def no_internet():
+    img, d = new_canvas()
+    d.text((W / 2, 150), "Нет интернета", font=font("x", 40), fill=0, anchor="ma")
+    d.text((W / 2, 220), "Ни одна сохранённая сеть Wi-Fi не дала интернет.", font=font("m", 22), fill=0, anchor="ma")
+    d.text((W / 2, 252), "Sticky пробует снова каждую минуту.", font=font("m", 22), fill=0, anchor="ma")
+    d.text((W / 2, 310), "Держать ▼ 2 секунды — меню сетей Wi-Fi", font=font("s", 22), fill=0, anchor="ma")
     return img
 
 
@@ -53,5 +78,9 @@ if __name__ == "__main__":
         f.write("// Сгенерировано render/embedded.py — не редактировать вручную\n#pragma once\n#include <Arduino.h>\n\n")
         f.write(emit("SCREEN_SETUP", setup_screen()))
         f.write(emit("SCREEN_LOADING", loading_screen()))
+        f.write(emit("SCREEN_WIFI_MENU", wifi_menu()))
+        f.write(emit("SCREEN_NO_INTERNET", no_internet()))
+        f.write("static const int MENU_ROW_Y0 = %d, MENU_ROW_H = %d;\n" % (MENU_ROW_Y0, MENU_ROW_H))
     setup_screen().convert("1").save("/tmp/out/setup.png")
+    wifi_menu().convert("1").save("/tmp/out/wifi_menu.png")
     print("wrote", out)
