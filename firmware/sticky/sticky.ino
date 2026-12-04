@@ -31,7 +31,7 @@
 #include <bb_captouch.h>
 #include "screens.h"
 
-#define FW_VERSION "0.3.1"
+#define FW_VERSION "0.3.2"
 #ifndef DEVICE_KEY
 #define DEVICE_KEY ""
 #endif
@@ -796,17 +796,23 @@ void setup() {
   apiBase = prefs.getString("api", "");
   prefs.end();
 
-  // Касания: калибровка при первом запуске
-  touchOk = touchBegin();
-  if (touchOk) {
-    prefs.begin("touch", true);
-    bool cal = prefs.getBool("ok", false);
-    touchSwap = prefs.getBool("swap", false);
-    tax = prefs.getFloat("ax", 1); tbx = prefs.getFloat("bx", 0);
-    tay = prefs.getFloat("ay", 1); tby = prefs.getFloat("by", 0);
-    prefs.end();
-    if (!cal && !touchCalibrate()) touchOk = false;
-  }
+  showStatic(SCREEN_LOADING);  // сразу показываем, что прошивка стартовала
+
+  // Касания включаются только после удачной калибровки (держать OK 2 с).
+  // Если прошлый запуск завис на сенсоре — сенсор больше не трогаем, пока его не включат вручную.
+  prefs.begin("touch", false);
+  bool cal = prefs.getBool("ok", false);
+  bool crashed = prefs.getBool("trying", false);
+  if (crashed) prefs.putBool("ok", false);
+  touchSwap = prefs.getBool("swap", false);
+  tax = prefs.getFloat("ax", 1); tbx = prefs.getFloat("bx", 0);
+  tay = prefs.getFloat("ay", 1); tby = prefs.getFloat("by", 0);
+  prefs.putBool("trying", cal && !crashed);
+  prefs.end();
+  if (cal && !crashed) touchOk = touchBegin();
+  prefs.begin("touch", false);
+  prefs.putBool("trying", false);
+  prefs.end();
 
   WiFi.mode(WIFI_STA);
   loadNets();
@@ -843,7 +849,10 @@ void loop() {
   BtnEvent e = readButton();
   if (e == EV_LONG_DOWN) { wifiMenu(); return; }
   if (e == EV_LONG_AI) {
-    if (touchBegin() && touchCalibrate()) touchOk = true;
+    prefs.begin("touch", false); prefs.putBool("trying", true); prefs.end();
+    bool ok = touchBegin();
+    prefs.begin("touch", false); prefs.putBool("trying", false); prefs.end();
+    touchOk = ok && touchCalibrate();
     render();
     return;
   }
