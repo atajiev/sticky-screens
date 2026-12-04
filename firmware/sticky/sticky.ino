@@ -31,7 +31,7 @@
 #include <bb_captouch.h>
 #include "screens.h"
 
-#define FW_VERSION "0.3.3"
+#define FW_VERSION "0.3.4"
 #ifndef DEVICE_KEY
 #define DEVICE_KEY ""
 #endif
@@ -235,24 +235,38 @@ void importCurrentConfig() {
   }
 }
 
+// Интернет есть, если отвечает хоть одна из проверок (некоторые сети режут отдельные адреса).
 bool internetOk() {
-  WiFiClient client;
-  HTTPClient http;
-  http.setTimeout(6000);
-  if (!http.begin(client, "http://connectivitycheck.gstatic.com/generate_204")) return false;
-  int code = http.GET();
-  http.end();
-  return code == 204;
+  {
+    WiFiClient client;
+    HTTPClient http;
+    http.setTimeout(6000);
+    if (http.begin(client, "http://connectivitycheck.gstatic.com/generate_204")) {
+      int code = http.GET();
+      http.end();
+      Serial.printf("check gstatic -> %d\n", code);
+      if (code == 204) return true;
+    }
+  }
+  String tmp;
+  bool ok = httpGetStr(String(PUBLIC_URL) + "manifest.json", tmp, false);
+  Serial.printf("check github -> %d\n", ok);
+  return ok;
 }
 
 bool tryNet(int i) {
   if (i < 0 || i >= netCount) return false;
   Serial.printf("Wi-Fi: пробую %s\n", nets[i].ssid.c_str());
   WiFi.disconnect(false, false);
-  delay(100);
+  delay(200);
+  WiFi.mode(WIFI_STA);
   WiFi.begin(nets[i].ssid.c_str(), nets[i].pass.c_str());
-  for (int k = 0; k < 60 && WiFi.status() != WL_CONNECTED; k++) delay(200);
-  if (WiFi.status() == WL_CONNECTED && internetOk()) {
+  for (int k = 0; k < 100 && WiFi.status() != WL_CONNECTED; k++) delay(200);
+  Serial.printf("Wi-Fi: status=%d ip=%s pass_len=%d\n", (int)WiFi.status(), WiFi.localIP().toString().c_str(), nets[i].pass.length());
+  if (WiFi.status() != WL_CONNECTED) return false;
+  // время нужно для HTTPS-проверок
+  configTzTime(TZ_INFO, "pool.ntp.org", "time.google.com");
+  if (internetOk()) {
     connectedNet = i;
     Serial.printf("Wi-Fi: %s — интернет есть\n", nets[i].ssid.c_str());
     return true;
@@ -292,6 +306,13 @@ bool connectBest() {
   for (int i = 0; i < netCount; i++) if (!used[i]) order[cnt++] = i;
   for (int k = 0; k < cnt; k++) {
     if (tryNet(order[k])) return true;
+  }
+  // Ни одна проверка не прошла — всё равно подключаемся к лучшей сети и пробуем работать.
+  if (cnt > 0) {
+    int i = order[0];
+    WiFi.begin(nets[i].ssid.c_str(), nets[i].pass.c_str());
+    for (int k = 0; k < 100 && WiFi.status() != WL_CONNECTED; k++) delay(200);
+    if (WiFi.status() == WL_CONNECTED) { connectedNet = i; return true; }
   }
   return false;
 }
