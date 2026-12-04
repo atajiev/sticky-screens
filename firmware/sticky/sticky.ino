@@ -10,6 +10,7 @@
  *  AI/OK            — на главный экран (на экране таймера — старт / пауза)
  *  держать ▼ 2 с    — меню сетей Wi-Fi
  *  держать OK 2 с   — заново настроить касания
+ *  ▲ и ▼ вместе 2 с  — читалка (CrossPoint)
  *  при включении держать ▲ и ▼ 3 с — забыть все сети Wi-Fi
  * Касания:
  *  главный экран — колонка открывает свой экран; задачи — квадратик отмечает «Готово» в Trello;
@@ -26,12 +27,13 @@
 #include <Preferences.h>
 #include <Wire.h>
 #include <esp_wifi.h>
+#include <esp_ota_ops.h>
 #include <time.h>
 #include <Seeed_GFX.h>
 #include <bb_captouch.h>
 #include "screens.h"
 
-#define FW_VERSION "0.3.7"
+#define FW_VERSION "0.4"
 #ifndef DEVICE_KEY
 #define DEVICE_KEY ""
 #endif
@@ -139,6 +141,7 @@ bool touchCalibrate();
 bool touchTap(int& sx, int& sy);
 void handleTap(int x, int y);
 void beep(int times);
+void openReader();
 int32_t timerRemaining();
 void drawTimer(bool partial);
 void timerTick();
@@ -721,6 +724,23 @@ void handleTap(int x, int y) {
   }
 }
 
+// ---------------------------------------------------------------- читалка (CrossPoint во втором слоте)
+
+void openReader() {
+  const esp_partition_t* other = esp_ota_get_next_update_partition(nullptr);
+  if (!other) return;
+  esp_app_desc_t desc;
+  if (esp_ota_get_partition_description(other, &desc) != ESP_OK) {  // читалка не установлена
+    beep(3);
+    return;
+  }
+  showStatic(SCREEN_READER);
+  if (esp_ota_set_boot_partition(other) == ESP_OK) {
+    delay(300);
+    ESP.restart();
+  }
+}
+
 // ---------------------------------------------------------------- таймер
 
 void beep(int times) {
@@ -892,6 +912,16 @@ void setup() {
 }
 
 void loop() {
+  // ▲ и ▼ вместе 2 секунды — читалка
+  if (buttonDown(PIN_BTN_UP) && buttonDown(PIN_BTN_DOWN)) {
+    uint32_t t0 = millis();
+    while (buttonDown(PIN_BTN_UP) && buttonDown(PIN_BTN_DOWN) && millis() - t0 < LONG_PRESS_MS) delay(10);
+    if (millis() - t0 >= LONG_PRESS_MS) {
+      while (buttonDown(PIN_BTN_UP) || buttonDown(PIN_BTN_DOWN)) delay(10);
+      openReader();
+      return;
+    }
+  }
   BtnEvent e = readButton();
   if (e == EV_LONG_DOWN) { wifiMenu(); return; }
   if (e == EV_LONG_AI) {

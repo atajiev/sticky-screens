@@ -503,7 +503,7 @@ def draw_main_a(weather, rates, prev, now, tasks, events):
             d.text((W - 22, y + 2), a, font=font("m", 13), fill=0, anchor="ra")
         y += 34
 
-    footer(d, "▲▼ экраны   ·   держать ▼ — Wi-Fi   ·   обновлено %s" % now.strftime("%H:%M"))
+    footer(d, "▲▼ экраны  ·  держать ▼ — Wi-Fi  ·  ▲+▼ — читалка  ·  %s" % now.strftime("%H:%M"))
     return img
 
 

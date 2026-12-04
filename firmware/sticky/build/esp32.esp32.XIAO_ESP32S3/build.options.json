@@ -1,7 +1,7 @@
 {
   "additionalFiles": "../..",
   "compiler.optimization_flags": "-Os",
-  "customBuildProperties": "runtime.tools.ctags.path=/home/claude/fakectags,compiler.cpp.extra_flags=-DDEVICE_KEY=\"93068cb467c2a0aa18da314d7351ad78\"",
+  "customBuildProperties": "runtime.tools.ctags.path=/home/claude/fakectags,compiler.cpp.extra_flags=-DDEVICE_KEY=\"93068cb467c2a0aa18da314d7351ad78\",build.flash_size=16MB",
   "fqbn": "esp32:esp32:XIAO_ESP32S3:PSRAM=opi,CDCOnBoot=cdc",
   "hardwareFolders": "/root/.arduino15/packages",
   "otherLibrariesFolders": "/root/Arduino/libraries",

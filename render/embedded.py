@@ -100,6 +100,14 @@ def touch_cal():
     return img
 
 
+def reader_switch():
+    img, d = new_canvas()
+    d.text((W / 2, 170), "Открываю читалку…", font=font("x", 40), fill=0, anchor="ma")
+    d.text((W / 2, 240), "Вернуться к экранам: в читалке Настройки →", font=font("m", 22), fill=0, anchor="ma")
+    d.text((W / 2, 272), "«Вернуться к дашборду»", font=font("s", 22), fill=0, anchor="ma")
+    return img
+
+
 def emit(name, img):
     b = to_bits(img)
     rows = []
@@ -117,6 +125,7 @@ if __name__ == "__main__":
         f.write(emit("SCREEN_WIFI_MENU", wifi_menu()))
         f.write(emit("SCREEN_NO_INTERNET", no_internet()))
         f.write(emit("SCREEN_TIMER", timer_screen()))
+        f.write(emit("SCREEN_READER", reader_switch()))
         f.write(emit("SCREEN_TOUCH_CAL", touch_cal()))
         b = to_bits(min_label())
         f.write("static const uint8_t LABEL_MIN[%d] PROGMEM = {%s};\n" % (len(b), ",".join("0x%02x" % x for x in b)))
