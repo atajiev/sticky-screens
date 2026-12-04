@@ -31,7 +31,7 @@
 #include <bb_captouch.h>
 #include "screens.h"
 
-#define FW_VERSION "0.3.4"
+#define FW_VERSION "0.3.5"
 #ifndef DEVICE_KEY
 #define DEVICE_KEY ""
 #endif
@@ -76,6 +76,7 @@ Net nets[MAX_NETS];
 int netCount = 0;
 int pinnedNet = -1;   // -1 = автовыбор
 int connectedNet = -1;
+volatile int lastDiscReason = 0;
 
 uint8_t* frames[REMOTE_COUNT] = {nullptr};
 bool haveFrame[REMOTE_COUNT] = {false};
@@ -257,11 +258,20 @@ bool internetOk() {
 bool tryNet(int i) {
   if (i < 0 || i >= netCount) return false;
   Serial.printf("Wi-Fi: пробую %s\n", nets[i].ssid.c_str());
-  WiFi.disconnect(false, false);
-  delay(200);
+  if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == nets[i].ssid && internetOk()) {
+    connectedNet = i;
+    return true;
+  }
+  WiFi.disconnect(true, false);
+  for (int k = 0; k < 20 && WiFi.status() == WL_CONNECTED; k++) delay(100);
+  delay(300);
   WiFi.mode(WIFI_STA);
+  WiFi.setMinSecurity(WIFI_AUTH_WEP);          // старые роутеры с WPA/TKIP
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
   WiFi.begin(nets[i].ssid.c_str(), nets[i].pass.c_str());
-  for (int k = 0; k < 100 && WiFi.status() != WL_CONNECTED; k++) delay(200);
+  uint8_t res = WiFi.waitForConnectResult(20000);
+  Serial.printf("Wi-Fi: result=%d reason=%d\n", res, lastDiscReason);
   Serial.printf("Wi-Fi: status=%d ip=%s pass_len=%d\n", (int)WiFi.status(), WiFi.localIP().toString().c_str(), nets[i].pass.length());
   if (WiFi.status() != WL_CONNECTED) return false;
   // время нужно для HTTPS-проверок
@@ -307,12 +317,10 @@ bool connectBest() {
   for (int k = 0; k < cnt; k++) {
     if (tryNet(order[k])) return true;
   }
-  // Ни одна проверка не прошла — всё равно подключаемся к лучшей сети и пробуем работать.
-  if (cnt > 0) {
-    int i = order[0];
-    WiFi.begin(nets[i].ssid.c_str(), nets[i].pass.c_str());
-    for (int k = 0; k < 100 && WiFi.status() != WL_CONNECTED; k++) delay(200);
-    if (WiFi.status() == WL_CONNECTED) { connectedNet = i; return true; }
+  // Подключились, но проверки интернета не прошли — всё равно пробуем работать.
+  if (WiFi.status() == WL_CONNECTED) {
+    for (int i = 0; i < netCount; i++) if (WiFi.SSID() == nets[i].ssid) connectedNet = i;
+    return true;
   }
   return false;
 }
@@ -839,6 +847,9 @@ void setup() {
   prefs.end();
 
   Serial.println("[4] wifi");
+  WiFi.onEvent([](WiFiEvent_t ev, WiFiEventInfo_t info) {
+    if (ev == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) lastDiscReason = info.wifi_sta_disconnected.reason;
+  });
   WiFi.mode(WIFI_STA);
   loadNets();
   if (netCount == 0) importCurrentConfig();  // переход с v0.1: берём сеть, сохранённую в ней
