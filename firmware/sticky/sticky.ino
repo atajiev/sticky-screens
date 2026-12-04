@@ -1,19 +1,22 @@
 /*
- * reTerminal Sticky — прошивка Азата, v0.2
+ * reTerminal Sticky — прошивка Азата, v0.3
  *
- * Что делает:
- *  - помнит до 5 сетей Wi-Fi (дом, телефон, работа…) и сам выбирает
- *    сеть с лучшим сигналом, где реально есть интернет
- *  - каждые 15 минут скачивает готовые экраны с GitHub (main / weather / rates)
- *  - рисует часы поверх главного экрана и обновляет их каждую минуту
+ * Экраны (листаются ▲ / ▼):
+ *   Главный (вариант A) · Календарь · Задачи · Курсы · Погода · Таймер
+ * Главный, календарь и задачи — с закрытого сервера (Cloudflare), погода и курсы — с GitHub.
  *
  * Кнопки:
  *  ▲ / ▼            — листать экраны
- *  AI/OK            — на главный экран
- *  держать ▼ 2 с    — меню сетей Wi-Fi (выбрать вручную / автовыбор / добавить)
- *  при включении держать ▲ и ▼ 3 с — забыть все сети
+ *  AI/OK            — на главный экран (на экране таймера — старт / пауза)
+ *  держать ▼ 2 с    — меню сетей Wi-Fi
+ *  держать OK 2 с   — заново настроить касания
+ *  при включении держать ▲ и ▼ 3 с — забыть все сети Wi-Fi
+ * Касания:
+ *  главный экран — колонка открывает свой экран; задачи — квадратик отмечает «Готово» в Trello;
+ *  таймер — кнопки 5 / 15 / 25 мин, старт/пауза, стоп.
  *
  * Плата в Arduino: XIAO_ESP32S3, PSRAM: OPI PSRAM. Библиотеки: Seeed_GFX2, WiFiManager (tzapu).
+ * Ключ устройства передаётся при сборке: --build-property "compiler.cpp.extra_flags=-DDEVICE_KEY=\"...\""
  */
 #include <Arduino.h>
 #include <WiFi.h>
@@ -21,14 +24,18 @@
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <Preferences.h>
+#include <Wire.h>
 #include <esp_wifi.h>
 #include <time.h>
 #include <Seeed_GFX.h>
 #include "screens.h"
 
-#define FW_VERSION "0.2"
+#define FW_VERSION "0.3"
+#ifndef DEVICE_KEY
+#define DEVICE_KEY ""
+#endif
 
-static const char* BASE_URL = "https://raw.githubusercontent.com/atajiev/sticky-screens/out/";
+static const char* PUBLIC_URL = "https://raw.githubusercontent.com/atajiev/sticky-screens/out/";
 static const char* TZ_INFO = "<+06>-6";  // Бишкек, UTC+6
 
 static const int PIN_POWER_HOLD = 45;
@@ -36,6 +43,8 @@ static const int PIN_POWER_LOCK = 46;
 static const int PIN_BTN_AI = 4;
 static const int PIN_BTN_UP = 5;
 static const int PIN_BTN_DOWN = 6;
+static const int PIN_BUZZER = 48;
+static const int PIN_TOUCH_SDA = 3, PIN_TOUCH_SCL = 2, PIN_TOUCH_EN = 42, PIN_TOUCH_RST = 41, PIN_TOUCH_INT = 21;
 
 static const int SCREEN_W = 800, SCREEN_H = 480;
 static const size_t FRAME_BYTES = SCREEN_W * SCREEN_H / 8;  // 48000
@@ -49,10 +58,13 @@ static const uint32_t LONG_PRESS_MS = 2000;
 static const uint32_t MENU_TIMEOUT_MS = 90UL * 1000UL;
 static const int FULL_REFRESH_EVERY = 30;
 
-static const char* SCREENS[] = {"main", "weather", "rates"};
-static const int SCREEN_COUNT = 3;
+// Экраны: первые REMOTE_COUNT скачиваются, последний (таймер) рисуется на устройстве.
+enum ScreenId { S_MAIN = 0, S_CALENDAR, S_TASKS, S_RATES, S_WEATHER, S_TIMER, S_COUNT };
+static const char* SCREEN_NAMES[] = {"main", "calendar", "tasks", "rates", "weather", "timer"};
+static const int REMOTE_COUNT = 5;
 
 static const int MAX_NETS = 5;
+static const int MAX_ROWS = 8;
 
 Seeed_GFX display(Seeed_Product::reTerminal_Sticky);
 Preferences prefs;
@@ -63,18 +75,36 @@ int netCount = 0;
 int pinnedNet = -1;   // -1 = автовыбор
 int connectedNet = -1;
 
-uint8_t* frames[SCREEN_COUNT] = {nullptr};
-bool haveFrame[SCREEN_COUNT] = {false};
+uint8_t* frames[REMOTE_COUNT] = {nullptr};
+bool haveFrame[REMOTE_COUNT] = {false};
 uint8_t* digits = nullptr;
 bool haveDigits = false;
 uint8_t* tmpBuf = nullptr;
+String apiBase = "";
 
-int current = 0;
+struct Row { String id; int y; int h; bool done; };
+Row rows[MAX_ROWS];
+int rowCount = 0;
+
+int current = S_MAIN;
 uint32_t lastFetch = 0;
 bool lastFetchOk = false;
 bool online = false;
 int lastMinuteShown = -1;
 int partialCount = 0;
+
+// Касания
+bool touchOk = false;
+uint8_t touchAddr = 0x5D;
+bool touchSwap = false;
+float tax = 1, tbx = 0, tay = 1, tby = 0;
+bool touchWasDown = false;
+
+// Таймер
+bool timerRunning = false, timerFinished = false;
+int32_t timerTotal = 1500, timerLeft = 1500;  // секунды
+uint32_t timerEndMs = 0;
+int timerShown = -1;
 
 enum BtnEvent { EV_NONE, EV_UP, EV_DOWN, EV_AI, EV_LONG_DOWN, EV_LONG_AI };
 
@@ -91,11 +121,26 @@ bool internetOk();
 bool tryNet(int i);
 bool connectBest();
 bool runPortal();
+void drawMenu(int sel);
 void wifiMenu();
-bool httpGet(const String& url, uint8_t* buf, size_t expected);
+bool httpGetBuf(const String& url, uint8_t* buf, size_t expected, bool withKey);
+bool httpGetStr(const String& url, String& out, bool withKey);
+bool httpPost(const String& url);
 bool fetchAll();
+void parseRows(const String& js);
 void drawClock(bool partial);
 void render();
+bool gtReadReg(uint16_t reg, uint8_t* buf, uint8_t len);
+bool gtWriteReg(uint16_t reg, uint8_t val);
+bool touchBegin();
+bool touchRaw(uint16_t& x, uint16_t& y);
+bool touchCalibrate();
+bool touchTap(int& sx, int& sy);
+void handleTap(int x, int y);
+void beep(int times);
+int32_t timerRemaining();
+void drawTimer(bool partial);
+void timerTick();
 
 void keepPowerOn() {
   pinMode(PIN_POWER_HOLD, OUTPUT);
@@ -326,15 +371,18 @@ void wifiMenu() {
   render();
 }
 
-// ---------------------------------------------------------------- экраны
 
-bool httpGet(const String& url, uint8_t* buf, size_t expected) {
+
+// ---------------------------------------------------------------- сеть: загрузка экранов
+
+bool httpGetBuf(const String& url, uint8_t* buf, size_t expected, bool withKey) {
   WiFiClientSecure client;
-  client.setInsecure();  // публичные картинки, без секретов
+  client.setInsecure();
   HTTPClient http;
   http.setTimeout(15000);
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   if (!http.begin(client, url)) return false;
+  if (withKey) http.addHeader("x-key", DEVICE_KEY);
   int code = http.GET();
   if (code != 200) {
     Serial.printf("GET %s -> %d\n", url.c_str(), code);
@@ -359,26 +407,97 @@ bool httpGet(const String& url, uint8_t* buf, size_t expected) {
   return got == expected;
 }
 
+bool httpGetStr(const String& url, String& out, bool withKey) {
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.setTimeout(15000);
+  if (!http.begin(client, url)) return false;
+  if (withKey) http.addHeader("x-key", DEVICE_KEY);
+  int code = http.GET();
+  if (code == 200) out = http.getString();
+  http.end();
+  return code == 200;
+}
+
+bool httpPost(const String& url) {
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.setTimeout(15000);
+  if (!http.begin(client, url)) return false;
+  http.addHeader("x-key", DEVICE_KEY);
+  int code = http.POST("");
+  http.end();
+  return code == 200;
+}
+
+// {"rows": [{"id": "…", "y": 72, "h": 44}, …]}
+void parseRows(const String& js) {
+  rowCount = 0;
+  int pos = 0;
+  while (rowCount < MAX_ROWS) {
+    int i = js.indexOf("\"id\"", pos);
+    if (i < 0) break;
+    int q1 = js.indexOf('"', js.indexOf(':', i) + 1);
+    int q2 = js.indexOf('"', q1 + 1);
+    int yi = js.indexOf("\"y\"", q2);
+    int hi = js.indexOf("\"h\"", q2);
+    if (q1 < 0 || q2 < 0 || yi < 0 || hi < 0) break;
+    rows[rowCount].id = js.substring(q1 + 1, q2);
+    rows[rowCount].y = js.substring(js.indexOf(':', yi) + 1).toInt();
+    rows[rowCount].h = js.substring(js.indexOf(':', hi) + 1).toInt();
+    rows[rowCount].done = false;
+    rowCount++;
+    pos = hi + 3;
+  }
+}
+
 bool fetchAll() {
   String bust = "?t=" + String((uint32_t)time(nullptr) / 300);
+  // Адрес закрытого сервера публикуется в config.json
+  String cfg;
+  if (httpGetStr(String(PUBLIC_URL) + "config.json" + bust, cfg, false)) {
+    int i = cfg.indexOf("\"api\"");
+    if (i >= 0) {
+      int q1 = cfg.indexOf('"', cfg.indexOf(':', i) + 1);
+      int q2 = cfg.indexOf('"', q1 + 1);
+      String a = cfg.substring(q1 + 1, q2);
+      if (a.startsWith("https://") && a != apiBase) {
+        apiBase = a;
+        prefs.begin("cfg", false);
+        prefs.putString("api", apiBase);
+        prefs.end();
+      }
+    }
+  }
+  bool api = apiBase.length() > 0 && strlen(DEVICE_KEY) > 0;
   bool ok = true;
-  if (httpGet(String(BASE_URL) + "digits.bin" + bust, tmpBuf, DIGITS_BYTES)) {
+
+  if ((api && httpGetBuf(apiBase + "/s/digits.bin", tmpBuf, DIGITS_BYTES, true)) ||
+      httpGetBuf(String(PUBLIC_URL) + "digits.bin" + bust, tmpBuf, DIGITS_BYTES, false)) {
     memcpy(digits, tmpBuf, DIGITS_BYTES);
     haveDigits = true;
   }
-  for (int i = 0; i < SCREEN_COUNT; i++) {
-    if (httpGet(String(BASE_URL) + SCREENS[i] + ".bin" + bust, tmpBuf, FRAME_BYTES)) {
+  for (int i = 0; i < REMOTE_COUNT; i++) {
+    bool got = api && httpGetBuf(apiBase + "/s/" + SCREEN_NAMES[i] + ".bin", tmpBuf, FRAME_BYTES, true);
+    if (!got && (i == S_MAIN || i == S_RATES || i == S_WEATHER)) {
+      got = httpGetBuf(String(PUBLIC_URL) + SCREEN_NAMES[i] + ".bin" + bust, tmpBuf, FRAME_BYTES, false);
+    }
+    if (got) {
       memcpy(frames[i], tmpBuf, FRAME_BYTES);
       haveFrame[i] = true;
     } else {
       ok = false;
     }
   }
+  String rj;
+  if (api && httpGetStr(apiBase + "/s/tasks.json", rj, true)) parseRows(rj);
   return ok;
 }
 
 void drawClock(bool partial) {
-  if (current != 0 || !haveDigits || !haveFrame[0]) return;
+  if (current != S_MAIN || !haveDigits || !haveFrame[S_MAIN]) return;
   struct tm t;
   if (!getLocalTime(&t, 50)) return;
   char s[6];
@@ -394,15 +513,305 @@ void drawClock(bool partial) {
   }
 }
 
+void drawRowDone(int i) {
+  int y = rows[i].y;
+  // галочка в квадратике и зачёркивание
+  display.fillRect(27, y + 12, 21, 21, TFT_WHITE);
+  display.drawWideLine(30, y + 22, 36, y + 29, 3, TFT_BLACK, TFT_WHITE);
+  display.drawWideLine(36, y + 29, 46, y + 14, 3, TFT_BLACK, TFT_WHITE);
+  display.fillRect(62, y + 21, 500, 3, TFT_BLACK);
+}
+
 void render() {
+  if (current == S_TIMER) {
+    drawTimer(false);
+    return;
+  }
   if (!haveFrame[current]) {
     showStatic(online ? SCREEN_LOADING : SCREEN_NO_INTERNET);
     return;
   }
   display.drawBitmap(0, 0, frames[current], SCREEN_W, SCREEN_H, TFT_BLACK, TFT_WHITE);
+  if (current == S_TASKS) {
+    for (int i = 0; i < rowCount; i++) if (rows[i].done) drawRowDone(i);
+  }
   drawClock(false);
   display.update();
   partialCount = 0;
+}
+
+// ---------------------------------------------------------------- касания (GT911)
+
+bool gtReadReg(uint16_t reg, uint8_t* buf, uint8_t len) {
+  Wire.beginTransmission(touchAddr);
+  Wire.write(reg >> 8);
+  Wire.write(reg & 0xFF);
+  if (Wire.endTransmission() != 0) return false;
+  if (Wire.requestFrom((int)touchAddr, (int)len) != len) return false;
+  for (int i = 0; i < len; i++) buf[i] = Wire.read();
+  return true;
+}
+
+bool gtWriteReg(uint16_t reg, uint8_t val) {
+  Wire.beginTransmission(touchAddr);
+  Wire.write(reg >> 8);
+  Wire.write(reg & 0xFF);
+  Wire.write(val);
+  return Wire.endTransmission() == 0;
+}
+
+bool touchBegin() {
+  pinMode(PIN_TOUCH_EN, OUTPUT);
+  digitalWrite(PIN_TOUCH_EN, HIGH);
+  delay(50);
+  // сброс: INT=LOW во время сброса → адрес 0x5D
+  pinMode(PIN_TOUCH_INT, OUTPUT);
+  digitalWrite(PIN_TOUCH_INT, LOW);
+  pinMode(PIN_TOUCH_RST, OUTPUT);
+  digitalWrite(PIN_TOUCH_RST, LOW);
+  delay(12);
+  digitalWrite(PIN_TOUCH_RST, HIGH);
+  delay(8);
+  pinMode(PIN_TOUCH_INT, INPUT);
+  delay(60);
+  Wire.begin(PIN_TOUCH_SDA, PIN_TOUCH_SCL, 400000);
+  const uint8_t addrs[] = {0x5D, 0x14};
+  for (uint8_t a : addrs) {
+    Wire.beginTransmission(a);
+    if (Wire.endTransmission() == 0) {
+      touchAddr = a;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool touchRaw(uint16_t& x, uint16_t& y) {
+  uint8_t st = 0;
+  if (!gtReadReg(0x814E, &st, 1)) return false;
+  if (!(st & 0x80)) return false;
+  bool got = false;
+  if ((st & 0x0F) > 0) {
+    uint8_t b[8];
+    if (gtReadReg(0x814F, b, 8)) {
+      x = b[1] | (b[2] << 8);
+      y = b[3] | (b[4] << 8);
+      got = true;
+    }
+  }
+  gtWriteReg(0x814E, 0);
+  return got;
+}
+
+static bool waitTouch(uint16_t& x, uint16_t& y, uint32_t timeoutMs) {
+  uint32_t t0 = millis();
+  while (millis() - t0 < timeoutMs) {
+    if (touchRaw(x, y)) {
+      uint32_t t1 = millis();  // ждём, пока палец уберут
+      uint16_t a, b;
+      while (millis() - t1 < 3000) {
+        if (!touchRaw(a, b)) { delay(40); if (!touchRaw(a, b)) break; }
+        delay(20);
+      }
+      return true;
+    }
+    delay(15);
+  }
+  return false;
+}
+
+// Два касания по кружкам — по ним вычисляем поворот и масштаб сенсора.
+bool touchCalibrate() {
+  const int sx[2] = {100, 700}, sy[2] = {110, 400};
+  uint16_t rx[2], ry[2];
+  for (int k = 0; k < 2; k++) {
+    display.drawBitmap(0, 0, SCREEN_TOUCH_CAL, SCREEN_W, SCREEN_H, TFT_BLACK, TFT_WHITE);
+    display.fillCircle(sx[k], sy[k], 22, TFT_BLACK);
+    display.fillCircle(sx[k], sy[k], 8, TFT_WHITE);
+    display.update();
+    if (!waitTouch(rx[k], ry[k], 60000)) return false;
+  }
+  float dxr = fabs((float)rx[1] - rx[0]), dyr = fabs((float)ry[1] - ry[0]);
+  bool swap = (dxr / max(1.0f, dyr)) < 1.0f;  // экран: dx=600, dy=290
+  float u0 = swap ? ry[0] : rx[0], u1 = swap ? ry[1] : rx[1];
+  float v0 = swap ? rx[0] : ry[0], v1 = swap ? rx[1] : ry[1];
+  if (fabs(u1 - u0) < 20 || fabs(v1 - v0) < 20) return false;
+  tax = (sx[1] - sx[0]) / (u1 - u0);
+  tbx = sx[0] - tax * u0;
+  tay = (sy[1] - sy[0]) / (v1 - v0);
+  tby = sy[0] - tay * v0;
+  touchSwap = swap;
+  if (fabs(tax) < 0.1f || fabs(tax) > 10 || fabs(tay) < 0.1f || fabs(tay) > 10) return false;
+  prefs.begin("touch", false);
+  prefs.putBool("ok", true);
+  prefs.putBool("swap", touchSwap);
+  prefs.putFloat("ax", tax); prefs.putFloat("bx", tbx);
+  prefs.putFloat("ay", tay); prefs.putFloat("by", tby);
+  prefs.end();
+  return true;
+}
+
+// Возвращает true один раз на каждое новое касание.
+bool touchTap(int& sx, int& sy) {
+  if (!touchOk) return false;
+  uint16_t x, y;
+  bool down = touchRaw(x, y);
+  if (down && !touchWasDown) {
+    touchWasDown = true;
+    float u = touchSwap ? y : x, v = touchSwap ? x : y;
+    sx = constrain((int)(tax * u + tbx), 0, SCREEN_W - 1);
+    sy = constrain((int)(tay * v + tby), 0, SCREEN_H - 1);
+    return true;
+  }
+  if (!down) {
+    static uint32_t upSince = 0;
+    if (touchWasDown) {
+      if (!upSince) upSince = millis();
+      if (millis() - upSince > 120) { touchWasDown = false; upSince = 0; }
+    }
+  }
+  return false;
+}
+
+void handleTap(int x, int y) {
+  Serial.printf("tap %d,%d on %s\n", x, y, SCREEN_NAMES[current]);
+  if (current == S_MAIN) {
+    int next = current;
+    if (y < 118 && x > 440) next = S_WEATHER;
+    else if (y >= 125 && y < SCREEN_H - 45) {
+      if (x < 264) next = S_CALENDAR;
+      else if (x < 520) next = S_TASKS;
+      else next = S_RATES;
+    }
+    if (next != current) { current = next; render(); }
+    return;
+  }
+  if (current == S_TASKS) {
+    if (x > 130) return;  // отмечаем только по квадратику
+    for (int i = 0; i < rowCount; i++) {
+      if (y >= rows[i].y && y < rows[i].y + rows[i].h && !rows[i].done) {
+        if (apiBase.length() && httpPost(apiBase + "/trello/done/" + rows[i].id)) {
+          rows[i].done = true;
+          drawRowDone(i);
+          display.updatePartial(16, rows[i].y, 600, rows[i].h);
+          beep(1);
+        } else {
+          beep(3);
+        }
+        return;
+      }
+    }
+    return;
+  }
+  if (current == S_TIMER) {
+    for (int i = 0; i < TIMER_BTN_COUNT; i++) {
+      const int16_t* r = TIMER_BTNS[i];
+      if (x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]) {
+        int32_t v = TIMER_BTN_SECS[i];
+        if (v > 0) {
+          timerTotal = timerLeft = v;
+          timerRunning = true;
+          timerFinished = false;
+          timerEndMs = millis() + (uint32_t)v * 1000UL;
+        } else if (v == -1) {
+          if (timerRunning) { timerLeft = timerRemaining(); timerRunning = false; }
+          else if (timerLeft > 0) { timerRunning = true; timerFinished = false; timerEndMs = millis() + (uint32_t)timerLeft * 1000UL; }
+        } else {
+          timerRunning = false;
+          timerFinished = false;
+          timerLeft = timerTotal;
+        }
+        timerShown = -1;
+        drawTimer(true);
+        return;
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------- таймер
+
+void beep(int times) {
+  for (int i = 0; i < times; i++) {
+    tone(PIN_BUZZER, 2200, 180);
+    delay(260);
+  }
+  noTone(PIN_BUZZER);
+}
+
+int32_t timerRemaining() {
+  if (!timerRunning) return timerLeft;
+  int32_t ms = (int32_t)(timerEndMs - millis());
+  return ms > 0 ? (ms + 999) / 1000 : 0;
+}
+
+static void drawGlyph2x(int x, int y, int idx) {
+  const uint8_t* g = digits + idx * GLYPH_BYTES;
+  for (int j = 0; j < GLYPH_H; j++) {
+    for (int i = 0; i < GLYPH_W; i++) {
+      bool on = g[j * (GLYPH_W / 8) + i / 8] & (0x80 >> (i & 7));
+      display.fillRect(x + i * 2, y + j * 2, 2, 2, on ? TFT_BLACK : TFT_WHITE);
+    }
+  }
+}
+
+void drawTimer(bool partial) {
+  int32_t left = timerRemaining();
+  if (!partial) display.drawBitmap(0, 0, SCREEN_TIMER, SCREEN_W, SCREEN_H, TFT_BLACK, TFT_WHITE);
+  const int top = 84, areaX = 100, areaW = 600;
+  display.fillRect(areaX, top, areaW, 250, TFT_WHITE);
+  if (haveDigits) {
+    if (left > 60) {
+      int m = (left + 59) / 60;
+      int gx = 400 - (m >= 10 ? 96 : 48) - 50;
+      if (m >= 10) { drawGlyph2x(gx, top, m / 10); gx += 96; }
+      drawGlyph2x(gx, top, m % 10);
+      display.drawBitmap(gx + 104, top + 88, LABEL_MIN, LABEL_MIN_W, LABEL_MIN_H, TFT_BLACK, TFT_WHITE);
+    } else {
+      int gx = 400 - 144;
+      drawGlyph2x(gx, top, 0);
+      drawGlyph2x(gx + 96, top, 10);
+      drawGlyph2x(gx + 192, top, left / 10);
+      drawGlyph2x(gx + 288, top, left % 10);
+    }
+  }
+  // полоска прогресса
+  int bw = 560, bx = 120, by = 300;
+  display.drawRect(bx, by, bw, 22, TFT_BLACK);
+  display.drawRect(bx + 1, by + 1, bw - 2, 20, TFT_BLACK);
+  int fill = timerTotal > 0 ? (int)((long)(bw - 6) * (timerTotal - left) / timerTotal) : 0;
+  display.fillRect(bx + 3, by + 3, fill, 16, TFT_BLACK);
+  timerShown = (left > 60) ? (left + 59) / 60 + 1000 : left;
+  if (partial) {
+    display.updatePartial(areaX, top, areaW, 250);
+    partialCount++;
+  } else {
+    display.update();
+    partialCount = 0;
+  }
+}
+
+void timerTick() {
+  if (!timerRunning) return;
+  int32_t left = timerRemaining();
+  if (left <= 0) {
+    timerRunning = false;
+    timerFinished = true;
+    timerLeft = 0;
+    if (current != S_TIMER) current = S_TIMER;
+    timerShown = -1;
+    drawTimer(false);
+    beep(4);
+    timerLeft = timerTotal;  // следующий старт — с того же времени
+    return;
+  }
+  if (current == S_TIMER) {
+    int shown = (left > 60) ? (left + 59) / 60 + 1000 : left;
+    if (shown != timerShown) {
+      if (partialCount >= FULL_REFRESH_EVERY) drawTimer(false);
+      else drawTimer(true);
+    }
+  }
 }
 
 // ---------------------------------------------------------------- старт и цикл
@@ -415,11 +824,27 @@ void setup() {
   pinMode(PIN_BTN_DOWN, INPUT_PULLUP);
   Serial.println("Sticky firmware v" FW_VERSION);
 
-  for (int i = 0; i < SCREEN_COUNT; i++) frames[i] = (uint8_t*)ps_malloc(FRAME_BYTES);
+  for (int i = 0; i < REMOTE_COUNT; i++) frames[i] = (uint8_t*)ps_malloc(FRAME_BYTES);
   digits = (uint8_t*)ps_malloc(DIGITS_BYTES);
   tmpBuf = (uint8_t*)ps_malloc(FRAME_BYTES);
 
   if (!display.begin()) Serial.println(display.lastResult().message);
+
+  prefs.begin("cfg", true);
+  apiBase = prefs.getString("api", "");
+  prefs.end();
+
+  // Касания: калибровка при первом запуске
+  touchOk = touchBegin();
+  if (touchOk) {
+    prefs.begin("touch", true);
+    bool cal = prefs.getBool("ok", false);
+    touchSwap = prefs.getBool("swap", false);
+    tax = prefs.getFloat("ax", 1); tbx = prefs.getFloat("bx", 0);
+    tay = prefs.getFloat("ay", 1); tby = prefs.getFloat("by", 0);
+    prefs.end();
+    if (!cal && !touchCalibrate()) touchOk = false;
+  }
 
   WiFi.mode(WIFI_STA);
   loadNets();
@@ -438,7 +863,6 @@ void setup() {
       wm.resetSettings();
     }
   }
-
   while (netCount == 0) runPortal();
 
   showStatic(SCREEN_LOADING);
@@ -456,27 +880,39 @@ void setup() {
 void loop() {
   BtnEvent e = readButton();
   if (e == EV_LONG_DOWN) { wifiMenu(); return; }
-  if (e == EV_UP || e == EV_DOWN || e == EV_AI) {
+  if (e == EV_LONG_AI) {
+    if (touchBegin() && touchCalibrate()) touchOk = true;
+    render();
+    return;
+  }
+  if (e == EV_AI && current == S_TIMER) {
+    handleTap(TIMER_BTNS[3][0] + 1, TIMER_BTNS[3][1] + 1);  // старт / пауза
+  } else if (e == EV_UP || e == EV_DOWN || e == EV_AI) {
     int next = current;
-    if (e == EV_UP) next = (current + SCREEN_COUNT - 1) % SCREEN_COUNT;
-    else if (e == EV_DOWN) next = (current + 1) % SCREEN_COUNT;
-    else next = 0;
+    if (e == EV_UP) next = (current + S_COUNT - 1) % S_COUNT;
+    else if (e == EV_DOWN) next = (current + 1) % S_COUNT;
+    else next = S_MAIN;
     if (next != current) { current = next; render(); }
   }
+
+  int tx, ty;
+  if (touchTap(tx, ty)) handleTap(tx, ty);
+
+  timerTick();
 
   uint32_t interval = lastFetchOk ? FETCH_INTERVAL_MS : RETRY_INTERVAL_MS;
   if (millis() - lastFetch >= interval) {
     if (WiFi.status() != WL_CONNECTED || !internetOk()) online = connectBest();
     lastFetchOk = online && fetchAll();
     lastFetch = millis();
-    render();
+    if (current != S_TIMER) render();
     return;
   }
 
   struct tm t;
-  if (current == 0 && haveFrame[0] && getLocalTime(&t, 10) && t.tm_min != lastMinuteShown) {
+  if (current == S_MAIN && haveFrame[S_MAIN] && getLocalTime(&t, 10) && t.tm_min != lastMinuteShown) {
     if (partialCount >= FULL_REFRESH_EVERY) render();
     else drawClock(true);
   }
-  delay(30);
+  delay(20);
 }

@@ -64,6 +64,42 @@ def no_internet():
     return img
 
 
+TIMER_BTNS = [("5 мин", 300), ("15 мин", 900), ("25 мин", 1500), ("Старт / пауза", -1), ("Стоп", -2)]
+TIMER_BTN_Y, TIMER_BTN_H = 356, 64
+
+
+def timer_btn_rects():
+    xs = [22, 152, 282, 412, 632]
+    ws = [118, 118, 118, 208, 146]
+    return [(x, TIMER_BTN_Y, w, TIMER_BTN_H) for x, w in zip(xs, ws)]
+
+
+def timer_screen():
+    img, d = new_canvas()
+    d.text((22, 14), "Таймер", font=font("x", 30), fill=0)
+    d.text((W - 22, 22), "OK — старт / пауза", font=font("m", 17), fill=0, anchor="ra")
+    d.line([22, 60, W - 22, 60], fill=0, width=2)
+    for (label, _), (x, y, w, h) in zip(TIMER_BTNS, timer_btn_rects()):
+        d.rounded_rectangle([x, y, x + w, y + h], radius=8, outline=0, width=3)
+        d.text((x + w / 2, y + h / 2), label, font=font("x", 21), fill=0, anchor="mm")
+    d.text((22, H - 30), "Голосом «таймер 10 минут» — в следующей версии   ·   ▲▼ экраны", font=font("m", 16), fill=0)
+    return img
+
+
+def min_label():
+    from PIL import Image
+    img = Image.new("L", (96, 48), 255)
+    ImageDraw.Draw(img).text((0, 4), "мин", font=font("x", 34), fill=0)
+    return img
+
+
+def touch_cal():
+    img, d = new_canvas()
+    d.text((W / 2, 190), "Настройка касаний", font=font("x", 36), fill=0, anchor="ma")
+    d.text((W / 2, 248), "Коснитесь центра кружка", font=font("m", 24), fill=0, anchor="ma")
+    return img
+
+
 def emit(name, img):
     b = to_bits(img)
     rows = []
@@ -80,7 +116,17 @@ if __name__ == "__main__":
         f.write(emit("SCREEN_LOADING", loading_screen()))
         f.write(emit("SCREEN_WIFI_MENU", wifi_menu()))
         f.write(emit("SCREEN_NO_INTERNET", no_internet()))
+        f.write(emit("SCREEN_TIMER", timer_screen()))
+        f.write(emit("SCREEN_TOUCH_CAL", touch_cal()))
+        b = to_bits(min_label())
+        f.write("static const uint8_t LABEL_MIN[%d] PROGMEM = {%s};\n" % (len(b), ",".join("0x%02x" % x for x in b)))
+        f.write("static const int LABEL_MIN_W = 96, LABEL_MIN_H = 48;\n")
+        rects = timer_btn_rects()
+        f.write("static const int TIMER_BTN_COUNT = %d;\n" % len(rects))
+        f.write("static const int16_t TIMER_BTNS[][4] = {%s};\n" % ",".join("{%d,%d,%d,%d}" % r for r in rects))
+        f.write("static const int32_t TIMER_BTN_SECS[] = {%s};\n" % ",".join(str(v) for _, v in TIMER_BTNS))
         f.write("static const int MENU_ROW_Y0 = %d, MENU_ROW_H = %d;\n" % (MENU_ROW_Y0, MENU_ROW_H))
     setup_screen().convert("1").save("/tmp/out/setup.png")
     wifi_menu().convert("1").save("/tmp/out/wifi_menu.png")
+    timer_screen().convert("1").save("/tmp/out/timer.png")
     print("wrote", out)
