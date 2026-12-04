@@ -26,17 +26,24 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.13"
 
-      - name: Правки и зависимости
+      - name: Правки и PlatformIO (как в CI самого CrossPoint)
         run: |
           python crosspoint/patch.py cp
-          pip install --quiet platformio
+          pip install --quiet -U https://github.com/pioarduino/platformio-core/archive/refs/tags/v6.1.19.zip
+          pip install --quiet -U "littlefs-python>=0.16.0" "fatfs-ng>=0.1.14" "pyyaml>=6.0.2" \
+            "rich-click>=1.8.6" "zopfli>=0.2.2" "intelhex>=2.3.0" "rich>=14.0.0" "urllib3<2" \
+            "cryptography>=45.0.3" "certifi>=2025.8.3" "ecdsa>=0.19.1" "bitstring>=4.3.1" \
+            "reedsolo>=1.5.3,<1.8" "esp-idf-size>=2.0.0" "esp-coredump>=1.14.0"
           pip install --quiet -r cp/requirements.txt
 
       - name: Сборка
         working-directory: cp
-        run: pio run -e sticky-gh_release
+        run: |
+          pio pkg install -e sticky-gh_release
+          ~/.platformio/penv/bin/python -m pip install --quiet "pioarduino==6.1.19" || true
+          pio run -e sticky-gh_release -j1
 
       - name: Публикуем в ветку fw
         run: |
