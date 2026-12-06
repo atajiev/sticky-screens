@@ -33,7 +33,7 @@
 #include <bb_captouch.h>
 #include "screens.h"
 
-#define FW_VERSION "0.4"
+#define FW_VERSION "0.4.1"
 #ifndef DEVICE_KEY
 #define DEVICE_KEY ""
 #endif
@@ -111,7 +111,7 @@ int32_t timerTotal = 1500, timerLeft = 1500;  // секунды
 uint32_t timerEndMs = 0;
 int timerShown = -1;
 
-enum BtnEvent { EV_NONE, EV_UP, EV_DOWN, EV_AI, EV_LONG_DOWN, EV_LONG_AI };
+enum BtnEvent { EV_NONE, EV_UP, EV_DOWN, EV_AI, EV_LONG_DOWN, EV_LONG_AI, EV_COMBO };
 
 // --- прототипы (сборка без автогенерации)
 void keepPowerOn();
@@ -166,6 +166,20 @@ BtnEvent readButton() {
   if (!buttonDown(pin)) return EV_NONE;
   uint32_t t0 = millis();
   while (buttonDown(pin)) {
+    // ▲ и ▼ нажаты вместе (не обязательно одновременно) — комбинация
+    if (buttonDown(PIN_BTN_UP) && buttonDown(PIN_BTN_DOWN)) {
+      uint32_t c0 = millis();
+      while (buttonDown(PIN_BTN_UP) && buttonDown(PIN_BTN_DOWN)) {
+        if (millis() - c0 >= LONG_PRESS_MS) {
+          beep(1);
+          while (buttonDown(PIN_BTN_UP) || buttonDown(PIN_BTN_DOWN)) delay(10);
+          return EV_COMBO;
+        }
+        delay(10);
+      }
+      while (buttonDown(PIN_BTN_UP) || buttonDown(PIN_BTN_DOWN)) delay(10);
+      return EV_NONE;
+    }
     if (millis() - t0 >= LONG_PRESS_MS) {
       while (buttonDown(pin)) delay(10);
       if (pin == PIN_BTN_DOWN) return EV_LONG_DOWN;
@@ -912,17 +926,8 @@ void setup() {
 }
 
 void loop() {
-  // ▲ и ▼ вместе 2 секунды — читалка
-  if (buttonDown(PIN_BTN_UP) && buttonDown(PIN_BTN_DOWN)) {
-    uint32_t t0 = millis();
-    while (buttonDown(PIN_BTN_UP) && buttonDown(PIN_BTN_DOWN) && millis() - t0 < LONG_PRESS_MS) delay(10);
-    if (millis() - t0 >= LONG_PRESS_MS) {
-      while (buttonDown(PIN_BTN_UP) || buttonDown(PIN_BTN_DOWN)) delay(10);
-      openReader();
-      return;
-    }
-  }
   BtnEvent e = readButton();
+  if (e == EV_COMBO) { openReader(); return; }
   if (e == EV_LONG_DOWN) { wifiMenu(); return; }
   if (e == EV_LONG_AI) {
     prefs.begin("touch", false); prefs.putBool("trying", true); prefs.end();
