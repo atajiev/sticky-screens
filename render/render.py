@@ -509,7 +509,7 @@ def draw_main_a(weather, rates, prev, now, tasks, events):
 
 def draw_tasks(tasks, now):
     img, d = new_canvas()
-    header_sub(d, "Задачи · Trello", now.strftime("%H:%M"))
+    header_sub(d, "На этой неделе · Trello", now.strftime("%H:%M"))
     rows = []
     if tasks is None:
         d.text((22, 100), "Trello подключается…", font=font("s", 24), fill=0)
@@ -546,7 +546,7 @@ def draw_tasks(tasks, now):
         y += 46
         d.line([22, y, W - 22, y], fill=0, width=1)
     if not tasks["items"]:
-        d.text((22, 100), "На сегодня задач нет", font=font("s", 24), fill=0)
+        d.text((22, 100), "В «На этой неделе» пусто", font=font("s", 24), fill=0)
     footer(d, "Касание по квадрату — «Готово» в Trello   ·   %d в списке   ·   ▲▼ экраны" % len(tasks["items"]))
     return img, rows
 

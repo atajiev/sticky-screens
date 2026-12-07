@@ -50,34 +50,20 @@ def fetch_trello(now):
 
 
 def build_tasks(cards, now):
-    end_today = now.replace(hour=23, minute=59, second=59)
+    """Фокус — только список «🎯 На этой неделе», в том порядке, как карточки стоят в Trello.
+    Просроченные из этого списка поднимаются наверх."""
+    week = sorted([c for c in cards if c.get("idList") == LISTS["week"]], key=lambda c: c.get("pos", 0))
     items, overdue = [], 0
-    for c in cards:
-        lst = LIST_NAMES.get(c.get("idList"), "")
-        if lst in ("done", "ideas"):
-            continue
+    for c in week:
         due = None
         if c.get("due"):
             due = dt.datetime.fromisoformat(c["due"].replace("Z", "+00:00")).astimezone(now.tzinfo)
-        done = bool(c.get("dueComplete"))
-        is_over = bool(due and due < now and not done)
+        is_over = bool(due and due < now and not c.get("dueComplete"))
         overdue += is_over
-        relevant = lst in ("week", "work") or (due is not None and due <= end_today and not done)
-        if not relevant:
-            continue
         tag, title = split_project(c["name"])
-        if is_over:
-            rank = 0
-        elif due and due <= end_today:
-            rank = 1
-        elif lst == "week":
-            rank = 2
-        else:
-            rank = 3
-        items.append({"id": c["id"], "title": title, "tag": tag, "list": lst, "due": due.isoformat() if due else None,
-                      "overdue": is_over, "rank": rank, "pos": c.get("pos", 0)})
-    items.sort(key=lambda x: (x["rank"], x["due"] or "9999", x["pos"]))
-    week = sorted([c for c in cards if c.get("idList") == LISTS["week"]], key=lambda c: c.get("pos", 0))
+        items.append({"id": c["id"], "title": title, "tag": tag, "list": "week", "due": due.isoformat() if due else None,
+                      "overdue": is_over, "rank": 0 if is_over else 2, "pos": c.get("pos", 0)})
+    items.sort(key=lambda x: (x["rank"], x["pos"]))
     main_task = None
     if week:
         tag, title = split_project(week[0]["name"])
