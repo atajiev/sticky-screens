@@ -2,7 +2,7 @@
 // Отдаёт устройству личные экраны из KV и выполняет действия (отметить задачу в Trello).
 // Доступ — по ключу устройства; здесь хранится только его SHA-256, сам ключ в коде не лежит.
 
-const DEVICE_KEY_SHA256 = "3b39c0331acb658c5e8d31a1fb0ef1c375d4a0b601a56e3ecde791e9998a61f8";
+const DEVICE_KEY_SHA256 = "8ffb7c999251cf0f9db2e00be1825de37a00a5c3a4353ba636120974f4b3b7ea";
 
 async function sha256hex(s) {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));

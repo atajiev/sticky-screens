@@ -1,5 +1,5 @@
 /*
- * reTerminal Sticky — прошивка Азата, v0.3
+ * reTerminal Sticky — прошивка Азата, v0.4.2
  *
  * Экраны (листаются ▲ / ▼):
  *   Главный (вариант A) · Календарь · Задачи · Курсы · Погода · Таймер
@@ -17,7 +17,9 @@
  *  таймер — кнопки 5 / 15 / 25 мин, старт/пауза, стоп.
  *
  * Плата в Arduino: XIAO_ESP32S3, PSRAM: OPI PSRAM. Библиотеки: Seeed_GFX2, WiFiManager (tzapu).
- * Ключ устройства передаётся при сборке: --build-property "compiler.cpp.extra_flags=-DDEVICE_KEY=\"...\""
+ * Ключ устройства хранится в памяти (NVS, раздел «cfg», поле «key»), в коде его нет — поэтому
+ * прошивку можно собирать на GitHub и публиковать. Записать ключ: собрать один раз с
+ * -DDEVICE_KEY="..." (при старте он сохранится в память) или ввести в портале Sticky-Setup.
  */
 #include <Arduino.h>
 #include <WiFi.h>
@@ -33,9 +35,9 @@
 #include <bb_captouch.h>
 #include "screens.h"
 
-#define FW_VERSION "0.4.1"
+#define FW_VERSION "0.4.2"
 #ifndef DEVICE_KEY
-#define DEVICE_KEY ""
+#define DEVICE_KEY ""   // пусто в сборках GitHub: берётся из памяти устройства
 #endif
 
 static const char* PUBLIC_URL = "https://raw.githubusercontent.com/atajiev/sticky-screens/out/";
@@ -48,6 +50,14 @@ static const int PIN_BTN_UP = 5;
 static const int PIN_BTN_DOWN = 6;
 static const int PIN_BUZZER = 48;
 static const int PIN_TOUCH_SDA = 3, PIN_TOUCH_SCL = 2, PIN_TOUCH_EN = 42, PIN_TOUCH_RST = 41, PIN_TOUCH_INT = 21;
+// Общая шина I2C (SHT40, акселерометр, датчик батареи BQ27220) — по документации Seeed
+static const int PIN_I2C_SDA = 1, PIN_I2C_SCL = 0;
+static const int PIN_CHG_EN = 39;    // EN_BAT_CHGn: LOW — заряд батареи разрешён
+static const int PIN_EXT_PWR = 9;    // HIGH — подключён USB
+static const uint8_t BQ27220_ADDR = 0x55;
+static const uint8_t BQ_REG_VOLTAGE = 0x08, BQ_REG_SOC = 0x2C;
+// Батарея и статус сети на главном экране: между часами и погодой
+static const int BAT_X = 276, BAT_Y = 20, BAT_W = 152, BAT_H = 66;
 
 static const int SCREEN_W = 800, SCREEN_H = 480;
 static const size_t FRAME_BYTES = SCREEN_W * SCREEN_H / 8;  // 48000
@@ -56,7 +66,9 @@ static const size_t GLYPH_BYTES = (GLYPH_W / 8) * GLYPH_H;
 static const size_t DIGITS_BYTES = GLYPH_BYTES * 11;
 
 static const uint32_t FETCH_INTERVAL_MS = 15UL * 60UL * 1000UL;
-static const uint32_t RETRY_INTERVAL_MS = 60UL * 1000UL;
+static const uint32_t RETRY_INTERVAL_MS = 60UL * 1000UL;      // первая повторная попытка без сети,
+static const uint32_t RETRY_MAX_MS = 15UL * 60UL * 1000UL;     // дальше пауза удваивается до 15 мин
+static const uint32_t BAT_READ_MS = 60UL * 1000UL;
 static const uint32_t LONG_PRESS_MS = 2000;
 static const uint32_t MENU_TIMEOUT_MS = 90UL * 1000UL;
 static const int FULL_REFRESH_EVERY = 30;
@@ -92,11 +104,33 @@ Row rows[MAX_ROWS];
 int rowCount = 0;
 
 int current = S_MAIN;
-uint32_t lastFetch = 0;
-bool lastFetchOk = false;
-bool online = false;
+String deviceKey;          // ключ закрытого сервера, из памяти устройства
+volatile uint32_t lastFetch = 0;
+volatile bool lastFetchOk = false;
+volatile bool online = false;
 int lastMinuteShown = -1;
 int partialCount = 0;
+
+// Сеть работает в отдельной задаче, чтобы кнопки отвечали, пока идёт подключение и загрузка.
+SemaphoreHandle_t dataMux = nullptr;   // кадры, цифры, строки задач (рекурсивный)
+#define LOCK() xSemaphoreTakeRecursive(dataMux, portMAX_DELAY)
+#define UNLOCK() xSemaphoreGiveRecursive(dataMux)
+SemaphoreHandle_t netMux = nullptr;    // Wi-Fi: фоновая загрузка или портал/меню
+enum NetCmd { NC_NONE = 0, NC_REFRESH, NC_RECONNECT };
+volatile int netCmd = NC_NONE;
+volatile bool netBusy = false;
+volatile bool newData = false;
+volatile bool wantPortal = false;      // при старте ни одна сеть не подключилась
+volatile uint32_t retryMs = 60000;
+
+// Батарея
+int batPct = -1;          // -1 — датчик не ответил
+int batMv = 0;
+bool batUsb = false;
+uint32_t lastBatRead = 0;
+int shownPct = -2;
+bool shownUsb = false;
+int shownNet = -1;        // 0 — норм, 1 — нет сети, 2 — обновляю
 
 // Касания
 bool touchOk = false;
@@ -125,7 +159,7 @@ void importCurrentConfig();
 bool internetOk();
 bool tryNet(int i);
 bool connectBest();
-bool runPortal();
+bool runPortal(bool cancellable);
 void drawMenu(int sel, bool full);
 void wifiMenu();
 bool httpGetBuf(const String& url, uint8_t* buf, size_t expected, bool withKey);
@@ -144,13 +178,82 @@ void beep(int times);
 void openReader();
 int32_t timerRemaining();
 void drawTimer(bool partial);
+void drawTimerLocked(bool partial);
 void timerTick();
+void readBattery();
+void drawStatus();
+bool statusChanged();
+void netTask(void*);
 
 void keepPowerOn() {
   pinMode(PIN_POWER_HOLD, OUTPUT);
   pinMode(PIN_POWER_LOCK, OUTPUT);
   digitalWrite(PIN_POWER_HOLD, HIGH);
   digitalWrite(PIN_POWER_LOCK, HIGH);
+  pinMode(PIN_CHG_EN, OUTPUT);
+  digitalWrite(PIN_CHG_EN, LOW);       // разрешаем заряд, как в примере Seeed
+  pinMode(PIN_EXT_PWR, INPUT);
+}
+
+// ---------------------------------------------------------------- батарея (BQ27220)
+
+static bool bqRead(uint8_t reg, uint16_t& v) {
+  Wire1.beginTransmission(BQ27220_ADDR);
+  Wire1.write(reg);
+  if (Wire1.endTransmission(false) != 0) return false;
+  if (Wire1.requestFrom((uint8_t)BQ27220_ADDR, (size_t)2, true) != 2) return false;
+  uint8_t lo = Wire1.read();
+  uint8_t hi = Wire1.read();
+  v = (uint16_t)lo | ((uint16_t)hi << 8);
+  return true;
+}
+
+void readBattery() {
+  uint16_t soc = 0, mv = 0;
+  batUsb = digitalRead(PIN_EXT_PWR) == HIGH;
+  if (bqRead(BQ_REG_SOC, soc) && soc <= 100 && bqRead(BQ_REG_VOLTAGE, mv)) {
+    batPct = soc;
+    batMv = mv;
+  } else {
+    batPct = -1;
+  }
+  lastBatRead = millis();
+  Serial.printf("battery %d%% %d mV usb=%d\n", batPct, batMv, batUsb);
+}
+
+// 0 — всё в порядке, 1 — нет сети, 2 — подключаюсь (только пока сети нет)
+static int netState() {
+  if (online) return 0;
+  return netBusy ? 2 : 1;
+}
+
+bool statusChanged() {
+  return batPct != shownPct || batUsb != shownUsb || netState() != shownNet;
+}
+
+// Значок батареи, процент, молния при зарядке; под ним — «нет сети» / «обновляю…».
+void drawStatus() {
+  display.fillRect(BAT_X, BAT_Y, BAT_W, BAT_H, TFT_WHITE);
+  int x = BAT_X + 4, y = BAT_Y + 4;
+  display.drawRect(x, y, 44, 22, TFT_BLACK);
+  display.drawRect(x + 1, y + 1, 42, 20, TFT_BLACK);
+  display.fillRect(x + 44, y + 7, 4, 8, TFT_BLACK);
+  if (batPct > 0) display.fillRect(x + 3, y + 3, max(1, 38 * batPct / 100), 16, TFT_BLACK);
+  String s = batPct >= 0 ? String(batPct) + "%" : String("--");
+  display.setTextColor(TFT_BLACK, TFT_WHITE);
+  display.setTextSize(3);
+  display.drawString(s, x + 56, y);
+  if (batUsb) {  // молния справа от процентов
+    int bx = x + 56 + (int)s.length() * 18 + 6;
+    display.fillTriangle(bx + 8, y, bx, y + 13, bx + 7, y + 13, TFT_BLACK);
+    display.fillTriangle(bx + 6, y + 9, bx + 13, y + 9, bx + 4, y + 22, TFT_BLACK);
+  }
+  int st = netState();
+  if (st == 1) display.drawBitmap(x, y + 32, LABEL_OFFLINE, LABEL_SMALL_W, LABEL_SMALL_H, TFT_BLACK, TFT_WHITE);
+  if (st == 2) display.drawBitmap(x, y + 32, LABEL_UPDATING, LABEL_SMALL_W, LABEL_SMALL_H, TFT_BLACK, TFT_WHITE);
+  shownPct = batPct;
+  shownUsb = batUsb;
+  shownNet = st;
 }
 
 bool buttonDown(int pin) { return digitalRead(pin) == LOW; }
@@ -258,6 +361,7 @@ bool internetOk() {
   {
     WiFiClient client;
     HTTPClient http;
+    http.setConnectTimeout(5000);
     http.setTimeout(6000);
     if (http.begin(client, "http://connectivitycheck.gstatic.com/generate_204")) {
       int code = http.GET();
@@ -287,7 +391,7 @@ bool tryNet(int i) {
   WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
   WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
   WiFi.begin(nets[i].ssid.c_str(), nets[i].pass.c_str());
-  uint8_t res = WiFi.waitForConnectResult(20000);
+  uint8_t res = WiFi.waitForConnectResult(15000);
   Serial.printf("Wi-Fi: result=%d reason=%d\n", res, lastDiscReason);
   Serial.printf("Wi-Fi: status=%d ip=%s pass_len=%d\n", (int)WiFi.status(), WiFi.localIP().toString().c_str(), nets[i].pass.length());
   if (WiFi.status() != WL_CONNECTED) return false;
@@ -343,15 +447,45 @@ bool connectBest() {
 }
 
 // Портал «Sticky-Setup»: новая сеть добавляется к списку, старые не стираются.
-bool runPortal() {
+// Любая кнопка закрывает портал (раньше он держал устройство до 5 минут без реакции на кнопки).
+// Вызывать только из основного цикла и под netMux.
+bool runPortal(bool cancellable) {
   WiFiManager wm;
+  wm.setConfigPortalBlocking(false);
   wm.setConfigPortalTimeout(300);
   wm.setBreakAfterConfig(true);   // сохраняем, даже если сеть сейчас недоступна (например, рабочая)
   wm.setConnectTimeout(15);
   wm.setTitle("Sticky");
-  wm.setAPCallback([](WiFiManager*) { showStatic(SCREEN_SETUP); });
+  // Поле для ключа: пустое — оставить как есть. Текущий ключ в портал не выводим (сеть портала открытая).
+  WiFiManagerParameter keyParam("key", "Ключ устройства (оставьте пустым, если не просили)", "", 40);
+  wm.addParameter(&keyParam);
+  bool saved = false;
+  wm.setSaveConfigCallback([&saved]() { saved = true; });
+  wm.setSaveParamsCallback([&saved]() { saved = true; });
+  showStatic(SCREEN_SETUP);
   wm.startConfigPortal("Sticky-Setup");
   int before = netCount;
+  uint32_t t0 = millis();
+  while (millis() - t0 < 300000UL) {
+    if (wm.process() || saved) break;
+    if (!wm.getConfigPortalActive()) break;
+    if (cancellable && (buttonDown(PIN_BTN_AI) || buttonDown(PIN_BTN_UP) || buttonDown(PIN_BTN_DOWN))) {
+      while (buttonDown(PIN_BTN_AI) || buttonDown(PIN_BTN_UP) || buttonDown(PIN_BTN_DOWN)) delay(10);
+      Serial.println("portal: закрыт кнопкой");
+      break;
+    }
+    delay(20);
+  }
+  wm.stopConfigPortal();
+  String k = String(keyParam.getValue());
+  k.trim();
+  if (k.length() == 32) {
+    deviceKey = k;
+    prefs.begin("cfg", false);
+    prefs.putString("key", deviceKey);
+    prefs.end();
+    Serial.println("portal: ключ устройства сохранён");
+  }
   importCurrentConfig();
   WiFi.mode(WIFI_STA);
   return netCount != before;
@@ -395,26 +529,23 @@ void wifiMenu() {
     else if (e == EV_DOWN) { sel = (sel + 1) % items; drawMenu(sel, false); }
     else if (e == EV_LONG_DOWN) break;
     else if (e == EV_AI) {
-      showStatic(SCREEN_LOADING);
       if (sel == 0) {
         pinnedNet = -1;
         saveNets();
-        online = connectBest();
       } else if (sel <= netCount) {
         pinnedNet = sel - 1;
         saveNets();
-        online = tryNet(pinnedNet) || connectBest();
       } else {
-        runPortal();
-        online = connectBest();
-        items = netCount + 2;
+        // портал нельзя открыть, пока фоновая задача занимает Wi-Fi — ждём её
+        showStatic(SCREEN_LOADING);
+        if (xSemaphoreTake(netMux, pdMS_TO_TICKS(120000)) != pdTRUE) { beep(3); drawMenu(sel, true); continue; }
+        runPortal(true);
+        xSemaphoreGive(netMux);
       }
-      if (online) break;
-      drawMenu(sel, true);
+      netCmd = NC_RECONNECT;   // подключение и загрузка — в фоне, кнопки при этом работают
+      break;
     }
   }
-  lastFetchOk = online && fetchAll();
-  lastFetch = millis();
   render();
 }
 
@@ -425,11 +556,13 @@ void wifiMenu() {
 bool httpGetBuf(const String& url, uint8_t* buf, size_t expected, bool withKey) {
   WiFiClientSecure client;
   client.setInsecure();
+  client.setHandshakeTimeout(12);   // по умолчанию 120 с — на плохой сети это «зависание»
   HTTPClient http;
+  http.setConnectTimeout(8000);
   http.setTimeout(15000);
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   if (!http.begin(client, url)) return false;
-  if (withKey) http.addHeader("x-key", DEVICE_KEY);
+  if (withKey) http.addHeader("x-key", deviceKey);
   int code = http.GET();
   if (code != 200) {
     Serial.printf("GET %s -> %d\n", url.c_str(), code);
@@ -457,10 +590,12 @@ bool httpGetBuf(const String& url, uint8_t* buf, size_t expected, bool withKey) 
 bool httpGetStr(const String& url, String& out, bool withKey) {
   WiFiClientSecure client;
   client.setInsecure();
+  client.setHandshakeTimeout(12);   // по умолчанию 120 с — на плохой сети это «зависание»
   HTTPClient http;
+  http.setConnectTimeout(8000);
   http.setTimeout(15000);
   if (!http.begin(client, url)) return false;
-  if (withKey) http.addHeader("x-key", DEVICE_KEY);
+  if (withKey) http.addHeader("x-key", deviceKey);
   int code = http.GET();
   if (code == 200) out = http.getString();
   http.end();
@@ -470,10 +605,12 @@ bool httpGetStr(const String& url, String& out, bool withKey) {
 bool httpPost(const String& url) {
   WiFiClientSecure client;
   client.setInsecure();
+  client.setHandshakeTimeout(12);   // по умолчанию 120 с — на плохой сети это «зависание»
   HTTPClient http;
+  http.setConnectTimeout(8000);
   http.setTimeout(15000);
   if (!http.begin(client, url)) return false;
-  http.addHeader("x-key", DEVICE_KEY);
+  http.addHeader("x-key", deviceKey);
   int code = http.POST("");
   http.end();
   return code == 200;
@@ -511,20 +648,24 @@ bool fetchAll() {
       int q2 = cfg.indexOf('"', q1 + 1);
       String a = cfg.substring(q1 + 1, q2);
       if (a.startsWith("https://") && a != apiBase) {
+        LOCK();
         apiBase = a;
+        UNLOCK();
         prefs.begin("cfg", false);
         prefs.putString("api", apiBase);
         prefs.end();
       }
     }
   }
-  bool api = apiBase.length() > 0 && strlen(DEVICE_KEY) > 0;
+  bool api = apiBase.length() > 0 && deviceKey.length() > 0;
   bool ok = true;
 
   if ((api && httpGetBuf(apiBase + "/s/digits.bin", tmpBuf, DIGITS_BYTES, true)) ||
       httpGetBuf(String(PUBLIC_URL) + "digits.bin" + bust, tmpBuf, DIGITS_BYTES, false)) {
+    LOCK();
     memcpy(digits, tmpBuf, DIGITS_BYTES);
     haveDigits = true;
+    UNLOCK();
   }
   for (int i = 0; i < REMOTE_COUNT; i++) {
     bool got = api && httpGetBuf(apiBase + "/s/" + SCREEN_NAMES[i] + ".bin", tmpBuf, FRAME_BYTES, true);
@@ -532,14 +673,20 @@ bool fetchAll() {
       got = httpGetBuf(String(PUBLIC_URL) + SCREEN_NAMES[i] + ".bin" + bust, tmpBuf, FRAME_BYTES, false);
     }
     if (got) {
+      LOCK();
       memcpy(frames[i], tmpBuf, FRAME_BYTES);
       haveFrame[i] = true;
+      UNLOCK();
     } else {
       ok = false;
     }
   }
   String rj;
-  if (api && httpGetStr(apiBase + "/s/tasks.json", rj, true)) parseRows(rj);
+  if (api && httpGetStr(apiBase + "/s/tasks.json", rj, true)) {
+    LOCK();
+    parseRows(rj);
+    UNLOCK();
+  }
   return ok;
 }
 
@@ -574,16 +721,21 @@ void render() {
     drawTimer(false);
     return;
   }
+  LOCK();
   if (!haveFrame[current]) {
-    showStatic(online ? SCREEN_LOADING : SCREEN_NO_INTERNET);
+    // данных ещё нет: пока идёт загрузка — «Загружаю», если сети нет — «Нет интернета»
+    showStatic((netBusy || online) ? SCREEN_LOADING : SCREEN_NO_INTERNET);
+    UNLOCK();
     return;
   }
   display.drawBitmap(0, 0, frames[current], SCREEN_W, SCREEN_H, TFT_BLACK, TFT_WHITE);
   if (current == S_TASKS) {
     for (int i = 0; i < rowCount; i++) if (rows[i].done) drawRowDone(i);
   }
+  if (current == S_MAIN) drawStatus();
   drawClock(false);
   display.update();
+  UNLOCK();
   partialCount = 0;
 }
 
@@ -699,10 +851,17 @@ void handleTap(int x, int y) {
     if (x > 130) return;  // отмечаем только по квадратику
     for (int i = 0; i < rowCount; i++) {
       if (y >= rows[i].y && y < rows[i].y + rows[i].h && !rows[i].done) {
-        if (apiBase.length() && httpPost(apiBase + "/trello/done/" + rows[i].id)) {
-          rows[i].done = true;
-          drawRowDone(i);
-          display.updatePartial(16, rows[i].y, 600, rows[i].h);
+        LOCK();
+        String id = rows[i].id, base = apiBase;
+        UNLOCK();
+        if (base.length() && httpPost(base + "/trello/done/" + id)) {
+          LOCK();
+          if (i < rowCount && rows[i].id == id) {   // список могли обновить, пока шёл запрос
+            rows[i].done = true;
+            drawRowDone(i);
+            display.updatePartial(16, rows[i].y, 600, rows[i].h);
+          }
+          UNLOCK();
           beep(1);
         } else {
           beep(3);
@@ -782,6 +941,12 @@ static void drawGlyph2x(int x, int y, int idx) {
 }
 
 void drawTimer(bool partial) {
+  LOCK();
+  drawTimerLocked(partial);
+  UNLOCK();
+}
+
+void drawTimerLocked(bool partial) {
   int32_t left = timerRemaining();
   if (!partial) display.drawBitmap(0, 0, SCREEN_TIMER, SCREEN_W, SCREEN_H, TFT_BLACK, TFT_WHITE);
   const int top = 84, areaX = 100, areaW = 600;
@@ -840,6 +1005,43 @@ void timerTick() {
   }
 }
 
+// ---------------------------------------------------------------- фоновая сеть
+
+// Подключение и загрузка экранов. Работает на ядре 0, основной цикл (кнопки, экран) — на ядре 1.
+void netTask(void*) {
+  bool first = true;
+  int fails = 0;
+  for (;;) {
+    uint32_t interval = lastFetchOk ? FETCH_INTERVAL_MS : retryMs;
+    int cmd = netCmd;
+    if (cmd != NC_NONE || millis() - lastFetch >= interval) {
+      netCmd = NC_NONE;
+      xSemaphoreTake(netMux, portMAX_DELAY);
+      netBusy = true;
+      bool wasOnline = online;
+      if (cmd == NC_RECONNECT || WiFi.status() != WL_CONNECTED || !internetOk()) online = connectBest();
+      if (online && (!wasOnline || first)) {
+        configTzTime(TZ_INFO, "pool.ntp.org", "time.google.com");
+        struct tm t;
+        getLocalTime(&t, 8000);
+      }
+      bool ok = online && fetchAll();
+      fails = ok ? 0 : fails + 1;
+      retryMs = ok ? RETRY_INTERVAL_MS : min(RETRY_INTERVAL_MS << min(fails - 1, 4), RETRY_MAX_MS);
+      lastFetchOk = ok;
+      lastFetch = millis();
+      netBusy = false;
+      xSemaphoreGive(netMux);
+      Serial.printf("[net] online=%d fetch=%d next=%lus\n", (int)online, (int)ok, (unsigned long)((ok ? FETCH_INTERVAL_MS : retryMs) / 1000));
+      // при включении ни одна сеть не подключилась — предложить портал (закрывается любой кнопкой)
+      if (first && !online) wantPortal = true;
+      first = false;
+      newData = true;
+    }
+    vTaskDelay(pdMS_TO_TICKS(200));
+  }
+}
+
 // ---------------------------------------------------------------- старт и цикл
 
 void setup() {
@@ -849,6 +1051,10 @@ void setup() {
   pinMode(PIN_BTN_UP, INPUT_PULLUP);
   pinMode(PIN_BTN_DOWN, INPUT_PULLUP);
   Serial.println("Sticky firmware v" FW_VERSION);
+  dataMux = xSemaphoreCreateRecursiveMutex();
+  netMux = xSemaphoreCreateMutex();
+  Wire1.begin(PIN_I2C_SDA, PIN_I2C_SCL, 400000);
+  readBattery();
 
   for (int i = 0; i < REMOTE_COUNT; i++) frames[i] = (uint8_t*)ps_malloc(FRAME_BYTES);
   digits = (uint8_t*)ps_malloc(DIGITS_BYTES);
@@ -858,9 +1064,15 @@ void setup() {
   if (!display.begin()) Serial.println(display.lastResult().message);
   Serial.println("[2] display ok");
 
-  prefs.begin("cfg", true);
+  prefs.begin("cfg", false);
   apiBase = prefs.getString("api", "");
+  deviceKey = prefs.getString("key", "");
+  if (strlen(DEVICE_KEY) > 0 && deviceKey != DEVICE_KEY) {   // сборка с ключом записывает его в память
+    deviceKey = DEVICE_KEY;
+    prefs.putString("key", deviceKey);
+  }
   prefs.end();
+  Serial.printf("device key: %s\n", deviceKey.length() ? "есть" : "НЕТ — экраны только публичные");
 
   showStatic(SCREEN_LOADING);  // сразу показываем, что прошивка стартовала
   Serial.println("[3] loading shown");
@@ -902,26 +1114,17 @@ void setup() {
       wm.resetSettings();
     }
   }
-  while (netCount == 0) runPortal();
+  bool portalShown = false;
+  while (netCount == 0) { runPortal(false); portalShown = true; }
+  if (portalShown) showStatic(SCREEN_LOADING);
 
-  showStatic(SCREEN_LOADING);
-  online = connectBest();
-  if (!online) {
-    // Ни одна сеть не подключилась — сразу открываем точку Sticky-Setup, чтобы поправить пароль.
-    Serial.println("[4b] no network -> portal");
-    runPortal();
-    online = connectBest();
-  }
   WiFi.setSleep(true);
   configTzTime(TZ_INFO, "pool.ntp.org", "time.google.com");
-  struct tm t;
-  if (online) getLocalTime(&t, 10000);
-
-  Serial.printf("[5] online=%d nets=%d\n", online, netCount);
-  lastFetchOk = online && fetchAll();
-  Serial.printf("[6] fetch=%d api=%s\n", lastFetchOk, apiBase.c_str());
-  lastFetch = millis();
-  render();
+  Serial.printf("[5] nets=%d\n", netCount);
+  // Сеть — в фоне: экран «Загружаю» остаётся, но кнопки сразу работают.
+  netBusy = true;
+  netCmd = NC_RECONNECT;
+  xTaskCreatePinnedToCore(netTask, "net", 16384, nullptr, 1, nullptr, 0);
   Serial.println("[7] rendered");
 }
 
@@ -945,6 +1148,18 @@ void loop() {
     else if (e == EV_DOWN) next = (current + 1) % S_COUNT;
     else next = S_MAIN;
     if (next != current) { current = next; render(); }
+    else if (e == EV_AI && !lastFetchOk && !netBusy) netCmd = NC_REFRESH;  // OK на главном без сети — повторить сейчас
+  }
+
+  // При включении не подключилась ни одна сеть — открываем Sticky-Setup (любая кнопка закрывает).
+  if (wantPortal) {
+    wantPortal = false;
+    if (xSemaphoreTake(netMux, 0) == pdTRUE) {
+      bool added = runPortal(true);
+      xSemaphoreGive(netMux);
+      if (added) netCmd = NC_RECONNECT;
+      render();
+    }
   }
 
   int tx, ty;
@@ -952,19 +1167,25 @@ void loop() {
 
   timerTick();
 
-  uint32_t interval = lastFetchOk ? FETCH_INTERVAL_MS : RETRY_INTERVAL_MS;
-  if (millis() - lastFetch >= interval) {
-    if (WiFi.status() != WL_CONNECTED || !internetOk()) online = connectBest();
-    lastFetchOk = online && fetchAll();
-    lastFetch = millis();
+  if (newData) {
+    newData = false;
     if (current != S_TIMER) render();
     return;
+  }
+
+  if (millis() - lastBatRead >= BAT_READ_MS) readBattery();
+  if (current == S_MAIN && haveFrame[S_MAIN] && statusChanged()) {
+    LOCK();
+    drawStatus();
+    display.updatePartial(BAT_X, BAT_Y, BAT_W, BAT_H);
+    UNLOCK();
+    partialCount++;
   }
 
   struct tm t;
   if (current == S_MAIN && haveFrame[S_MAIN] && getLocalTime(&t, 10) && t.tm_min != lastMinuteShown) {
     if (partialCount >= FULL_REFRESH_EVERY) render();
-    else drawClock(true);
+    else { LOCK(); drawClock(true); UNLOCK(); }
   }
   delay(20);
 }

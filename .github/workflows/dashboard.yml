@@ -1,0 +1,71 @@
+name: build-dashboard
+
+# Собирает прошивку-дашборд (firmware/sticky) и кладёт её в ветку fw-dashboard:
+#   sticky-app.bin  — прошивать с 0x10000 (только дашборд, настройки и ключ сохраняются)
+#   sticky-full.bin — прошивать с 0x0 (дашборд + читалка из ветки fw; настройки стираются)
+# Ключа устройства в этих файлах нет: прошивка берёт его из памяти устройства (NVS),
+# поэтому их можно публиковать в открытом репозитории.
+on:
+  push:
+    branches: [main]
+    paths: ["firmware/sticky/**", ".github/workflows/dashboard.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: arduino/setup-arduino-cli@v2
+
+      - name: Ядро esp32 и библиотеки (версии как в локальной сборке v0.4.2)
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli config set library.enable_unsafe_install true
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.13
+          arduino-cli lib install --git-url https://github.com/Seeed-Studio/Seeed_GFX2.git#87ffac233b2ed123e8db03c9e3d0eb2fc8e01886
+          arduino-cli lib install --git-url https://github.com/bitbank2/bb_captouch.git#9ceb2f55ce9993b2b022d43ac050030cd7dd868b
+          arduino-cli lib install --git-url https://github.com/tzapu/WiFiManager.git#4131fe617d01d746677e8b909379597162c2ca58
+
+      - name: Сборка (без ключа)
+        run: |
+          arduino-cli compile -b esp32:esp32:XIAO_ESP32S3:PSRAM=opi,CDCOnBoot=cdc \
+            --build-property build.flash_size=16MB \
+            --build-path build firmware/sticky
+          if strings build/sticky.ino.bin | grep -Eq '^[0-9a-f]{32}$'; then
+            echo "::warning::В прошивке нашлась строка, похожая на ключ — проверьте сборку"
+          fi
+
+      - name: Полный образ (дашборд + читалка)
+        run: |
+          git fetch -q --depth 1 origin fw
+          git show origin/fw:crosspoint.bin > crosspoint.bin
+          ESPTOOL=$(ls -d ~/.arduino15/packages/esp32/tools/esptool_py/*/ | head -1)esptool
+          "$ESPTOOL" --chip esp32s3 merge-bin -o sticky-full.bin --flash-size 16MB \
+            0x0 build/sticky.ino.bootloader.bin \
+            0x8000 build/sticky.ino.partitions.bin \
+            0xe000 ~/.arduino15/packages/esp32/hardware/esp32/3.3.13/tools/partitions/boot_app0.bin \
+            0x10000 build/sticky.ino.bin \
+            0x650000 crosspoint.bin
+
+      - name: Публикуем в ветку fw-dashboard
+        run: |
+          mkdir -p out
+          cp build/sticky.ino.bin out/sticky-app.bin
+          cp sticky-full.bin out/sticky-full.bin
+          VER=$(grep -o 'FW_VERSION "[^"]*"' firmware/sticky/sticky.ino | cut -d'"' -f2)
+          echo "{\"version\":\"$VER\",\"commit\":\"${GITHUB_SHA::7}\"}" > out/version.json
+          ls -la out
+          cd out
+          git init -q -b fw-dashboard
+          git config user.name "sticky-bot"
+          git config user.email "sticky-bot@users.noreply.github.com"
+          git add -A
+          git commit -q -m "dashboard v$VER (${GITHUB_SHA::7})"
+          git push -q -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" fw-dashboard

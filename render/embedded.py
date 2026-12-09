@@ -34,8 +34,9 @@ def setup_screen():
 def loading_screen():
     img, d = new_canvas()
     d.text((W / 2, 170), "Загружаю экраны…", font=font("x", 40), fill=0, anchor="ma")
-    d.text((W / 2, 240), "Если надпись висит дольше минуты —", font=font("m", 22), fill=0, anchor="ma")
-    d.text((W / 2, 272), "проверьте интернет. Sticky повторит сам.", font=font("m", 22), fill=0, anchor="ma")
+    d.text((W / 2, 240), "Кнопки работают и во время загрузки:", font=font("m", 22), fill=0, anchor="ma")
+    d.text((W / 2, 272), "▲▼ — экраны, держать ▼ 2 с — сети Wi-Fi", font=font("m", 22), fill=0, anchor="ma")
+    d.text((W / 2, 330), "Если экран не меняется от кнопок — Sticky выключен: подключите USB", font=font("r", 18), fill=0, anchor="ma")
     return img
 
 
@@ -59,7 +60,7 @@ def no_internet():
     img, d = new_canvas()
     d.text((W / 2, 150), "Нет интернета", font=font("x", 40), fill=0, anchor="ma")
     d.text((W / 2, 220), "Ни одна сохранённая сеть Wi-Fi не дала интернет.", font=font("m", 22), fill=0, anchor="ma")
-    d.text((W / 2, 252), "Sticky пробует снова каждую минуту.", font=font("m", 22), fill=0, anchor="ma")
+    d.text((W / 2, 252), "Sticky сам повторит попытку (от 1 до 15 минут).", font=font("m", 22), fill=0, anchor="ma")
     d.text((W / 2, 310), "Держать ▼ 2 секунды — меню сетей Wi-Fi", font=font("s", 22), fill=0, anchor="ma")
     return img
 
@@ -90,6 +91,14 @@ def min_label():
     from PIL import Image
     img = Image.new("L", (96, 48), 255)
     ImageDraw.Draw(img).text((0, 4), "мин", font=font("x", 34), fill=0)
+    return img
+
+
+def small_label(text, w=128, h=28):
+    """Короткая надпись для главного экрана (прошивка сама кириллицу не рисует)."""
+    from PIL import Image
+    img = Image.new("L", (w, h), 255)
+    ImageDraw.Draw(img).text((0, 3), text, font=font("s", 19), fill=0)
     return img
 
 
@@ -130,6 +139,10 @@ if __name__ == "__main__":
         b = to_bits(min_label())
         f.write("static const uint8_t LABEL_MIN[%d] PROGMEM = {%s};\n" % (len(b), ",".join("0x%02x" % x for x in b)))
         f.write("static const int LABEL_MIN_W = 96, LABEL_MIN_H = 48;\n")
+        for name, text in [("LABEL_OFFLINE", "нет сети"), ("LABEL_UPDATING", "обновляю…")]:
+            b = to_bits(small_label(text))
+            f.write("static const uint8_t %s[%d] PROGMEM = {%s};\n" % (name, len(b), ",".join("0x%02x" % x for x in b)))
+        f.write("static const int LABEL_SMALL_W = 128, LABEL_SMALL_H = 28;\n")
         rects = timer_btn_rects()
         f.write("static const int TIMER_BTN_COUNT = %d;\n" % len(rects))
         f.write("static const int16_t TIMER_BTNS[][4] = {%s};\n" % ",".join("{%d,%d,%d,%d}" % r for r in rects))
@@ -138,4 +151,5 @@ if __name__ == "__main__":
     setup_screen().convert("1").save("/tmp/out/setup.png")
     wifi_menu().convert("1").save("/tmp/out/wifi_menu.png")
     timer_screen().convert("1").save("/tmp/out/timer.png")
+    loading_screen().convert("1").save("/tmp/out/loading.png")
     print("wrote", out)
