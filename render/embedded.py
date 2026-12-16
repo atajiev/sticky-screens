@@ -35,7 +35,7 @@ def loading_screen():
     img, d = new_canvas()
     d.text((W / 2, 170), "Загружаю экраны…", font=font("x", 40), fill=0, anchor="ma")
     d.text((W / 2, 240), "Кнопки работают и во время загрузки:", font=font("m", 22), fill=0, anchor="ma")
-    d.text((W / 2, 272), "▲▼ — экраны, держать ▼ 2 с — сети Wi-Fi", font=font("m", 22), fill=0, anchor="ma")
+    d.text((W / 2, 272), "▲▼ — экраны, держать ▼ 2 с — сети Wi-Fi, держать OK — голос", font=font("m", 22), fill=0, anchor="ma")
     d.text((W / 2, 330), "Если экран не меняется от кнопок — Sticky выключен: подключите USB", font=font("r", 18), fill=0, anchor="ma")
     return img
 
@@ -109,6 +109,31 @@ def touch_cal():
     return img
 
 
+def voice_rec():
+    img, d = new_canvas()
+    d.ellipse([W / 2 - 34, 96, W / 2 + 34, 164], fill=0)
+    d.text((W / 2, 196), "Говорите…", font=font("x", 44), fill=0, anchor="ma")
+    d.text((W / 2, 266), "Держите OK, пока говорите, и отпустите в конце", font=font("m", 24), fill=0, anchor="ma")
+    d.text((W / 2, 302), "Микрофон снизу · до 15 секунд", font=font("m", 22), fill=0, anchor="ma")
+    return img
+
+
+def voice_wait():
+    img, d = new_canvas()
+    d.text((W / 2, 180), "Распознаю…", font=font("x", 44), fill=0, anchor="ma")
+    d.text((W / 2, 250), "Запись отправлена на сервер, это займёт несколько секунд", font=font("m", 22), fill=0, anchor="ma")
+    return img
+
+
+def voice_err():
+    img, d = new_canvas()
+    d.text((W / 2, 150), "Не получилось распознать", font=font("x", 40), fill=0, anchor="ma")
+    d.text((W / 2, 220), "Нет связи с сервером или нет ключа устройства.", font=font("m", 22), fill=0, anchor="ma")
+    d.text((W / 2, 252), "Проверьте Wi-Fi (держать ▼ 2 с) и попробуйте ещё раз.", font=font("m", 22), fill=0, anchor="ma")
+    d.text((W / 2, 320), "Любая кнопка — назад", font=font("s", 22), fill=0, anchor="ma")
+    return img
+
+
 def reader_switch():
     img, d = new_canvas()
     d.text((W / 2, 170), "Открываю читалку…", font=font("x", 40), fill=0, anchor="ma")
@@ -136,6 +161,9 @@ if __name__ == "__main__":
         f.write(emit("SCREEN_TIMER", timer_screen()))
         f.write(emit("SCREEN_READER", reader_switch()))
         f.write(emit("SCREEN_TOUCH_CAL", touch_cal()))
+        f.write(emit("SCREEN_VOICE_REC", voice_rec()))
+        f.write(emit("SCREEN_VOICE_WAIT", voice_wait()))
+        f.write(emit("SCREEN_VOICE_ERR", voice_err()))
         b = to_bits(min_label())
         f.write("static const uint8_t LABEL_MIN[%d] PROGMEM = {%s};\n" % (len(b), ",".join("0x%02x" % x for x in b)))
         f.write("static const int LABEL_MIN_W = 96, LABEL_MIN_H = 48;\n")
@@ -152,4 +180,6 @@ if __name__ == "__main__":
     wifi_menu().convert("1").save("/tmp/out/wifi_menu.png")
     timer_screen().convert("1").save("/tmp/out/timer.png")
     loading_screen().convert("1").save("/tmp/out/loading.png")
+    voice_rec().convert("1").save("/tmp/out/voice_rec.png")
+    voice_err().convert("1").save("/tmp/out/voice_err.png")
     print("wrote", out)

@@ -1,6 +1,9 @@
 // Закрытый сервер Sticky на Cloudflare Workers.
-// Отдаёт устройству личные экраны из KV и выполняет действия (отметить задачу в Trello).
+// Отдаёт устройству личные экраны из KV и выполняет действия (отметить задачу в Trello,
+// распознать голос).
 // Доступ — по ключу устройства; здесь хранится только его SHA-256, сам ключ в коде не лежит.
+
+import { handleVoice } from "./voice.js";
 
 const DEVICE_KEY_SHA256 = "8ffb7c999251cf0f9db2e00be1825de37a00a5c3a4353ba636120974f4b3b7ea";
 
@@ -51,6 +54,9 @@ export default {
       const r = await fetch(`https://api.trello.com/1/cards/${m[1]}?${q}`, { method: "PUT" });
       return json({ ok: r.ok }, r.ok ? 200 : 502);
     }
+
+    // Голосовой ввод: тело — WAV 16 кГц / 16 бит / моно, ответ — экран 800×480 (48000 байт)
+    if (req.method === "POST" && url.pathname === "/voice") return handleVoice(req, env);
 
     return json({ error: "not found" }, 404);
   },

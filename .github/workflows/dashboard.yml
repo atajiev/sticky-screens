@@ -35,9 +35,10 @@ jobs:
 
       - name: Сборка (без ключа)
         run: |
+          set -o pipefail
           arduino-cli compile -b esp32:esp32:XIAO_ESP32S3:PSRAM=opi,CDCOnBoot=cdc \
             --build-property build.flash_size=16MB \
-            --build-path build firmware/sticky
+            --build-path build firmware/sticky 2>&1 | tee build.log
           if strings build/sticky.ino.bin | grep -Eq '^[0-9a-f]{32}$'; then
             echo "::warning::В прошивке нашлась строка, похожая на ключ — проверьте сборку"
           fi
@@ -69,3 +70,17 @@ jobs:
           git add -A
           git commit -q -m "dashboard v$VER (${GITHUB_SHA::7})"
           git push -q -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" fw-dashboard
+
+      # Если сборка упала — журнал компилятора в ветку ci-log (чтобы его можно было прочитать без входа в GitHub)
+      - name: Журнал ошибки сборки
+        if: failure()
+        run: |
+          mkdir -p log && cp build.log log/build.log 2>/dev/null || echo "нет build.log" > log/build.log
+          echo "${GITHUB_SHA::7}" > log/commit.txt
+          cd log
+          git init -q -b ci-log
+          git config user.name "sticky-bot"
+          git config user.email "sticky-bot@users.noreply.github.com"
+          git add -A
+          git commit -q -m "build failed ${GITHUB_SHA::7}"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" ci-log

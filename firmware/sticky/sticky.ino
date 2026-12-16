@@ -1,5 +1,5 @@
 /*
- * reTerminal Sticky — прошивка Азата, v0.4.2
+ * reTerminal Sticky — прошивка Азата, v0.5.0
  *
  * Экраны (листаются ▲ / ▼):
  *   Главный (вариант A) · Календарь · Задачи · Курсы · Погода · Таймер
@@ -8,15 +8,23 @@
  * Кнопки:
  *  ▲ / ▼            — листать экраны
  *  AI/OK            — на главный экран (на экране таймера — старт / пауза)
+ *  держать OK       — голосовой ввод: говорить, пока кнопка нажата (до 15 с)
  *  держать ▼ 2 с    — меню сетей Wi-Fi
- *  держать OK 2 с   — заново настроить касания
+ *  держать ▲ 2 с    — заново настроить касания
  *  ▲ и ▼ вместе 2 с  — читалка (CrossPoint)
  *  при включении держать ▲ и ▼ 3 с — забыть все сети Wi-Fi
  * Касания:
  *  главный экран — колонка открывает свой экран; задачи — квадратик отмечает «Готово» в Trello;
  *  таймер — кнопки 5 / 15 / 25 мин, старт/пауза, стоп.
  *
- * Плата в Arduino: XIAO_ESP32S3, PSRAM: OPI PSRAM. Библиотеки: Seeed_GFX2, WiFiManager (tzapu).
+ * Голос: PDM-микрофон (CLK GPIO19, DATA GPIO20, питание GPIO38) → WAV 16 кГц → POST /voice
+ * на закрытый сервер (Whisper в Cloudflare Workers AI) → в ответ готовый экран с текстом.
+ * GPIO19/20 — это ещё и выводы USB самого ESP32-S3, поэтому журнал идёт через UART0 (CH343),
+ * а USB-контроллер чипа отключается от выводов при старте. Для платы XIAO_ESP32S3 пункт
+ * CDCOnBoot=cdc означает «Disabled» — так и нужно.
+ *
+ * Плата в Arduino: XIAO_ESP32S3, PSRAM: OPI PSRAM, USB CDC On Boot: Disabled (CDCOnBoot=cdc).
+ * Библиотеки: Seeed_GFX2, WiFiManager (tzapu).
  * Ключ устройства хранится в памяти (NVS, раздел «cfg», поле «key»), в коде его нет — поэтому
  * прошивку можно собирать на GitHub и публиковать. Записать ключ: собрать один раз с
  * -DDEVICE_KEY="..." (при старте он сохранится в память) или ввести в портале Sticky-Setup.
@@ -33,9 +41,12 @@
 #include <time.h>
 #include <Seeed_GFX.h>
 #include <bb_captouch.h>
+#include <ESP_I2S.h>
+#include "soc/soc.h"
+#include "soc/usb_serial_jtag_reg.h"
 #include "screens.h"
 
-#define FW_VERSION "0.4.2"
+#define FW_VERSION "0.5.0"
 #ifndef DEVICE_KEY
 #define DEVICE_KEY ""   // пусто в сборках GitHub: берётся из памяти устройства
 #endif
@@ -54,6 +65,8 @@ static const int PIN_TOUCH_SDA = 3, PIN_TOUCH_SCL = 2, PIN_TOUCH_EN = 42, PIN_TO
 static const int PIN_I2C_SDA = 1, PIN_I2C_SCL = 0;
 static const int PIN_CHG_EN = 39;    // EN_BAT_CHGn: LOW — заряд батареи разрешён
 static const int PIN_EXT_PWR = 9;    // HIGH — подключён USB
+// PDM-микрофон MSM261: такт и данные; питание микрофона включается только на время записи
+static const int PIN_MIC_CLK = 19, PIN_MIC_DATA = 20, PIN_MIC_PWR = 38;
 static const uint8_t BQ27220_ADDR = 0x55;
 static const uint8_t BQ_REG_VOLTAGE = 0x08, BQ_REG_SOC = 0x2C;
 // Батарея и статус сети на главном экране: между часами и погодой
@@ -70,6 +83,12 @@ static const uint32_t RETRY_INTERVAL_MS = 60UL * 1000UL;      // первая п
 static const uint32_t RETRY_MAX_MS = 15UL * 60UL * 1000UL;     // дальше пауза удваивается до 15 мин
 static const uint32_t BAT_READ_MS = 60UL * 1000UL;
 static const uint32_t LONG_PRESS_MS = 2000;
+static const uint32_t VOICE_HOLD_MS = 450;       // OK дольше — начинается запись
+static const uint32_t VOICE_RATE = 16000;
+static const uint32_t VOICE_MAX_MS = 15000;
+static const uint32_t VOICE_MIN_MS = 600;        // короче — считаем случайным нажатием
+static const uint32_t VOICE_SKIP_MS = 120;       // первые мс после включения микрофона — щелчок, выбрасываем
+static const size_t WAV_HDR = 44;
 static const uint32_t MENU_TIMEOUT_MS = 90UL * 1000UL;
 static const int FULL_REFRESH_EVERY = 30;
 
@@ -145,7 +164,8 @@ int32_t timerTotal = 1500, timerLeft = 1500;  // секунды
 uint32_t timerEndMs = 0;
 int timerShown = -1;
 
-enum BtnEvent { EV_NONE, EV_UP, EV_DOWN, EV_AI, EV_LONG_DOWN, EV_LONG_AI, EV_COMBO };
+// EV_HOLD_AI приходит, пока OK ещё нажата (запись идёт, пока её держат)
+enum BtnEvent { EV_NONE, EV_UP, EV_DOWN, EV_AI, EV_LONG_DOWN, EV_LONG_UP, EV_HOLD_AI, EV_COMBO };
 
 // --- прототипы (сборка без автогенерации)
 void keepPowerOn();
@@ -184,6 +204,7 @@ void readBattery();
 void drawStatus();
 bool statusChanged();
 void netTask(void*);
+void voiceInput();
 
 void keepPowerOn() {
   pinMode(PIN_POWER_HOLD, OUTPUT);
@@ -259,6 +280,7 @@ void drawStatus() {
 bool buttonDown(int pin) { return digitalRead(pin) == LOW; }
 
 // Короткое нажатие — по отпусканию; долгое — сразу через 2 с.
+// OK: удержание дольше VOICE_HOLD_MS сразу даёт EV_HOLD_AI, не дожидаясь отпускания.
 BtnEvent readButton() {
   int pin = -1;
   if (buttonDown(PIN_BTN_UP)) pin = PIN_BTN_UP;
@@ -283,11 +305,11 @@ BtnEvent readButton() {
       while (buttonDown(PIN_BTN_UP) || buttonDown(PIN_BTN_DOWN)) delay(10);
       return EV_NONE;
     }
+    if (pin == PIN_BTN_AI && millis() - t0 >= VOICE_HOLD_MS) return EV_HOLD_AI;
     if (millis() - t0 >= LONG_PRESS_MS) {
       while (buttonDown(pin)) delay(10);
       if (pin == PIN_BTN_DOWN) return EV_LONG_DOWN;
-      if (pin == PIN_BTN_AI) return EV_LONG_AI;
-      return EV_UP;
+      return EV_LONG_UP;
     }
     delay(10);
   }
@@ -1005,6 +1027,163 @@ void timerTick() {
   }
 }
 
+// ---------------------------------------------------------------- голосовой ввод
+
+I2SClass micI2S;
+uint8_t* voiceBuf = nullptr;                    // WAV: заголовок + PCM 16 бит моно
+static const size_t VOICE_PCM_MAX = VOICE_RATE * 2 * VOICE_MAX_MS / 1000;
+volatile size_t voiceLen = 0;                   // байт PCM записано
+volatile bool voiceStop = false;
+volatile bool voiceDone = false;
+
+// Запись идёт в отдельной задаче: основной цикл в это время обновляет экран (это ~1–2 с).
+void voiceTask(void*) {
+  uint8_t tmp[1024];
+  size_t skip = VOICE_RATE * 2 * VOICE_SKIP_MS / 1000;
+  while (!voiceStop && voiceLen < VOICE_PCM_MAX) {
+    size_t n = micI2S.readBytes((char*)tmp, sizeof(tmp));
+    if (n == 0) { vTaskDelay(1); continue; }
+    if (skip) { size_t k = min(skip, n); skip -= k; if (k == n) continue; memmove(tmp, tmp + k, n - k); n -= k; }
+    n = min(n, VOICE_PCM_MAX - voiceLen);
+    memcpy(voiceBuf + WAV_HDR + voiceLen, tmp, n);
+    voiceLen += n;
+  }
+  voiceDone = true;
+  vTaskDelete(nullptr);
+}
+
+static void put32(uint8_t* p, uint32_t v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
+static void put16(uint8_t* p, uint16_t v) { p[0] = v; p[1] = v >> 8; }
+
+void writeWavHeader(size_t pcm) {
+  uint8_t* h = voiceBuf;
+  memcpy(h, "RIFF", 4); put32(h + 4, 36 + pcm); memcpy(h + 8, "WAVEfmt ", 8);
+  put32(h + 16, 16); put16(h + 20, 1); put16(h + 22, 1);
+  put32(h + 24, VOICE_RATE); put32(h + 28, VOICE_RATE * 2); put16(h + 32, 2); put16(h + 34, 16);
+  memcpy(h + 36, "data", 4); put32(h + 40, pcm);
+}
+
+// Микрофон тихий: убираем постоянную составляющую и поднимаем громкость до ~90% (не больше ×24).
+void normalizeVoice(size_t pcm) {
+  int16_t* s = (int16_t*)(voiceBuf + WAV_HDR);
+  size_t n = pcm / 2;
+  if (!n) return;
+  int64_t sum = 0;
+  for (size_t i = 0; i < n; i++) sum += s[i];
+  int32_t dc = sum / (int64_t)n;
+  int32_t peak = 1;
+  for (size_t i = 0; i < n; i++) peak = max(peak, (int32_t)abs((int32_t)s[i] - dc));
+  float g = min(24.0f, 29500.0f / peak);
+  for (size_t i = 0; i < n; i++) {
+    int32_t v = (int32_t)(((int32_t)s[i] - dc) * g);
+    s[i] = (int16_t)constrain(v, -32767, 32767);
+  }
+  Serial.printf("voice: %u мс, dc=%d peak=%d gain=%.1f\n", (unsigned)(n * 1000 / VOICE_RATE), (int)dc, (int)peak, g);
+}
+
+// Ждать любую кнопку (или тайм-аут), затем вернуть обычный экран.
+void waitAnyButton(uint32_t ms) {
+  while (buttonDown(PIN_BTN_AI) || buttonDown(PIN_BTN_UP) || buttonDown(PIN_BTN_DOWN)) delay(10);
+  uint32_t t0 = millis();
+  while (millis() - t0 < ms) {
+    if (buttonDown(PIN_BTN_AI) || buttonDown(PIN_BTN_UP) || buttonDown(PIN_BTN_DOWN)) {
+      delay(30);
+      while (buttonDown(PIN_BTN_UP) || buttonDown(PIN_BTN_DOWN)) delay(10);
+      // OK можно не отпускать: если её держат — loop() сразу начнёт новую запись
+      break;
+    }
+    delay(20);
+  }
+}
+
+bool voiceSend(size_t wavLen) {
+  String base;
+  LOCK(); base = apiBase; UNLOCK();
+  if (!base.length() || !deviceKey.length()) { Serial.println("voice: нет адреса сервера или ключа"); return false; }
+  if (xSemaphoreTake(netMux, pdMS_TO_TICKS(45000)) != pdTRUE) { Serial.println("voice: сеть занята"); return false; }
+  netBusy = true;
+  bool ok = false;
+  if (WiFi.status() != WL_CONNECTED) online = connectBest();
+  if (WiFi.status() == WL_CONNECTED) {
+    WiFiClientSecure client;
+    client.setInsecure();
+    client.setHandshakeTimeout(12);
+    HTTPClient http;
+    http.setConnectTimeout(8000);
+    http.setTimeout(30000);
+    if (http.begin(client, base + "/voice")) {
+      http.addHeader("x-key", deviceKey);
+      http.addHeader("Content-Type", "audio/wav");
+      uint32_t t0 = millis();
+      int code = http.POST(voiceBuf, wavLen);
+      Serial.printf("voice: POST %u байт -> %d за %lu мс\n", (unsigned)wavLen, code, (unsigned long)(millis() - t0));
+      if (code == 200) {
+        WiFiClient* st = http.getStreamPtr();
+        size_t got = 0;
+        uint32_t t1 = millis();
+        while (got < FRAME_BYTES && millis() - t1 < 20000) {
+          size_t avail = st->available();
+          if (avail) got += st->readBytes(voiceBuf + got, min(avail, FRAME_BYTES - got));  // запись больше не нужна
+          else if (!http.connected()) break;
+          else delay(5);
+        }
+        ok = got == FRAME_BYTES;
+      }
+      http.end();
+    }
+  }
+  netBusy = false;
+  xSemaphoreGive(netMux);
+  return ok;
+}
+
+void voiceInput() {
+  if (!voiceBuf) voiceBuf = (uint8_t*)ps_malloc(WAV_HDR + VOICE_PCM_MAX);
+  if (!voiceBuf) { beep(3); return; }
+
+  tone(PIN_BUZZER, 2600, 50);   // короткий сигнал «пишу» — до включения микрофона, чтобы не попал в запись
+  delay(70);
+  noTone(PIN_BUZZER);
+  digitalWrite(PIN_MIC_PWR, HIGH);
+  delay(30);
+  micI2S.setPinsPdmRx(PIN_MIC_CLK, PIN_MIC_DATA);
+  if (!micI2S.begin(I2S_MODE_PDM_RX, VOICE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO)) {
+    Serial.println("voice: I2S не запустился");
+    digitalWrite(PIN_MIC_PWR, LOW);
+    beep(3);
+    return;
+  }
+  voiceLen = 0;
+  voiceStop = false;
+  voiceDone = false;
+  uint32_t t0 = millis();
+  xTaskCreatePinnedToCore(voiceTask, "voice", 4096, nullptr, 3, nullptr, 1);
+
+  showStatic(SCREEN_VOICE_REC);
+  while (buttonDown(PIN_BTN_AI) && !voiceDone && millis() - t0 < VOICE_MAX_MS + 500) delay(10);
+  voiceStop = true;
+  while (!voiceDone) delay(5);
+  micI2S.end();
+  digitalWrite(PIN_MIC_PWR, LOW);
+  size_t pcm = voiceLen;
+
+  if (pcm < VOICE_RATE * 2 * VOICE_MIN_MS / 1000) {   // случайное нажатие
+    Serial.println("voice: слишком коротко");
+    render();
+    return;
+  }
+  beep(1);
+  normalizeVoice(pcm);
+  writeWavHeader(pcm);
+
+  showStatic(SCREEN_VOICE_WAIT);
+  bool ok = voiceSend(WAV_HDR + pcm);
+  if (ok) showStatic(voiceBuf);   // ответ сервера — готовый экран 800×480
+  else { showStatic(SCREEN_VOICE_ERR); beep(3); }
+  waitAnyButton(ok ? 120000 : 30000);
+  render();
+}
+
 // ---------------------------------------------------------------- фоновая сеть
 
 // Подключение и загрузка экранов. Работает на ядре 0, основной цикл (кнопки, экран) — на ядре 1.
@@ -1046,6 +1225,11 @@ void netTask(void*) {
 
 void setup() {
   keepPowerOn();
+  // Выводы USB чипа (GPIO19/20) заняты микрофоном: отключаем от них USB-контроллер.
+  // Прошивка и журнал при этом идут через CH343 (UART0), как и раньше.
+  CLEAR_PERI_REG_MASK(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_USB_PAD_ENABLE);
+  pinMode(PIN_MIC_PWR, OUTPUT);
+  digitalWrite(PIN_MIC_PWR, LOW);
   Serial.begin(115200);
   pinMode(PIN_BTN_AI, INPUT_PULLUP);
   pinMode(PIN_BTN_UP, INPUT_PULLUP);
@@ -1132,7 +1316,8 @@ void loop() {
   BtnEvent e = readButton();
   if (e == EV_COMBO) { openReader(); return; }
   if (e == EV_LONG_DOWN) { wifiMenu(); return; }
-  if (e == EV_LONG_AI) {
+  if (e == EV_HOLD_AI) { voiceInput(); return; }
+  if (e == EV_LONG_UP) {
     prefs.begin("touch", false); prefs.putBool("trying", true); prefs.end();
     bool ok = touchBegin();
     prefs.begin("touch", false); prefs.putBool("trying", false); prefs.end();
